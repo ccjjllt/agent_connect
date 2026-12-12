@@ -1,0 +1,410 @@
+import { execFileQuick } from "../utils/exec.mjs";
+import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
+import {
+  composePromptWithRole,
+  createTempFile,
+  filterModels,
+  normalizePermissionMode,
+} from "./base.mjs";
+
+const CAPABILITIES = {
+  modelSelection: true,
+  reasoningEffort: true, // via provider/model#variant
+  sessionResume: true,
+  sessionFork: true,
+  nativeReview: false,
+  structuredOutput: false,
+  worktreeIsolation: true,
+  imageInput: true, // via -f
+  agentProfiles: true, // build, plan, explore, general, etc.
+};
+
+const CACHE_TTL_MS = 60_000;
+let modelsCache = { ts: 0, models: [] };
+let agentsCache = { ts: 0, agents: [] };
+
+async function fetchOpencodeModels(binPath, refresh = false) {
+  const now = Date.now();
+  if (!refresh && modelsCache.models.length > 0 && now - modelsCache.ts < CACHE_TTL_MS) {
+    return modelsCache.models;
+  }
+  const res = await execFileQuick(binPath, ["models"], {
+    env: buildChildEnv(),
+    timeoutMs: 12000,
+  });
+  if (!res.ok) return modelsCache.models;
+
+  const lines = res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("ERROR") && l.includes("/"));
+
+  const models = lines.map((id) => {
+    const slashIdx = id.indexOf("/");
+    const provider = slashIdx !== -1 ? id.slice(0, slashIdx) : "unknown";
+    const name = slashIdx !== -1 ? id.slice(slashIdx + 1) : id;
+    return {
+      id,
+      name,
+      provider,
+      description: "",
+      context_window: null,
+      reasoning_efforts: [],
+      default_reasoning_effort: null,
+      hidden: false,
+    };
+  });
+
+  modelsCache = { ts: now, models };
+  return models;
+}
+
+async function fetchOpencodeAgents(binPath, refresh = false) {
+  const now = Date.now();
+  if (!refresh && agentsCache.agents.length > 0 && now - agentsCache.ts < CACHE_TTL_MS) {
+    return agentsCache.agents;
+  }
+  const res = await execFileQuick(binPath, ["debug", "agents"], {
+    env: buildChildEnv(),
+    timeoutMs: 12000,
+  });
+  if (!res.ok) return agentsCache.agents;
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (!Array.isArray(parsed)) return agentsCache.agents;
+    const agents = parsed
+      .filter((a) => !a.hidden)
+      .map((a) => ({
+        id: a.id,
+        name: a.name || a.id,
+        mode: a.mode || "primary",
+        description: a.description || "",
+      }));
+    agentsCache = { ts: now, agents };
+    return agents;
+  } catch {
+    return agentsCache.agents;
+  }
+}
+
+export const opencodeBackend = {
+  id: "opencode",
+  displayName: "OpenCode",
+  capabilities: CAPABILITIES,
+
+  resolveBin(config) {
+    return resolveBinary("opencode", {
+      envVar: "AGENT_CONNECT_OPENCODE_BIN",
+      configPath: config?.backends?.opencode?.binPath,
+    });
+  },
+
+  async detect(config) {
+    const binPath = this.resolveBin(config);
+    let version = null;
+    let models = [];
+    let agents = [];
+    if (binPath) {
+      const [verRes, modelList, agentList] = await Promise.all([
+        execFileQuick(binPath, ["--version"], { env: buildChildEnv(), timeoutMs: 5000 }),
+        fetchOpencodeModels(binPath, false),
+        fetchOpencodeAgents(binPath, false),
+      ]);
+      if (verRes.ok) {
+        version = verRes.stdout.trim() || null;
+      }
+      models = modelList;
+      agents = agentList;
+    }
+
+    const authenticated = models.length > 0;
+    return {
+      id: this.id,
+      displayName: this.displayName,
+      installed: Boolean(binPath),
+      binPath,
+      version,
+      authenticated,
+      authNote: authenticated
+        ? `${models.length} models available across configured providers`
+        : "No OpenCode models available. Run 'opencode auth' to configure providers.",
+      defaultModel: config?.backends?.opencode?.defaultModel || null,
+      defaultReasoningEffort: null,
+      modelCount: models.length,
+      totalModelCount: models.length,
+      agents,
+      capabilities: CAPABILITIES,
+    };
+  },
+
+  async listModels(config, opts = {}) {
+    const binPath = this.resolveBin(config);
+    if (!binPath) {
+      return {
+        backend: this.id,
+        default_model: null,
+        models: [],
+        agents: [],
+        source: "opencode models (binary not found)",
+      };
+    }
+    const [allModels, agents] = await Promise.all([
+      fetchOpencodeModels(binPath, Boolean(opts.refresh)),
+      fetchOpencodeAgents(binPath, Boolean(opts.refresh)),
+    ]);
+    return {
+      backend: this.id,
+      default_model: config?.backends?.opencode?.defaultModel || null,
+      models: filterModels(allModels, opts),
+      agents,
+      source: "opencode models",
+    };
+  },
+
+  async buildInvocation(req, ctx = {}) {
+    const config = ctx.config || {};
+    const bin = this.resolveBin(config);
+    if (!bin) {
+      throw new Error("opencode binary not found in PATH or ~/.opencode/bin");
+    }
+
+    const perm = normalizePermissionMode(
+      req.permission_mode,
+      config.defaultPermissionMode || "workspace_write"
+    );
+    const cleanupPaths = [];
+    const args = ["run", "--format", "json"];
+
+    if (req.standalone || config?.backends?.opencode?.standalone) {
+      args.push("--standalone");
+    }
+
+    if (req.session_id) {
+      args.push("--session", req.session_id);
+      if (req.fork) {
+        args.push("--fork");
+      }
+    }
+
+    const baseModel = req.model || config?.backends?.opencode?.defaultModel;
+    if (baseModel) {
+      const modelSpec =
+        req.reasoning_effort && !String(baseModel).includes("#")
+          ? `${baseModel}#${req.reasoning_effort}`
+          : baseModel;
+      args.push("--model", modelSpec);
+    }
+
+    if (req.agent_profile) {
+      args.push("--agent", req.agent_profile);
+    } else if (perm === "read_only") {
+      args.push("--agent", "plan");
+    } else {
+      args.push("--agent", "build");
+    }
+
+    // Prevent interactive permission prompts from stalling headless runs
+    args.push("--auto");
+
+    if (req.name) {
+      args.push("--title", req.name);
+    }
+
+    if (req.include_thinking || req.reasoning_effort) {
+      args.push("--thinking");
+    }
+
+    if (Array.isArray(req.files)) {
+      for (const f of req.files) {
+        args.push("-f", f);
+      }
+    }
+
+    if (Array.isArray(config?.backends?.opencode?.extraArgs)) {
+      args.push(...config.backends.opencode.extraArgs);
+    }
+    if (Array.isArray(req.extra_args)) {
+      args.push(...req.extra_args);
+    }
+
+    let promptBody = composePromptWithRole(req.prompt, {
+      role: req.role,
+      system_prompt: req.system_prompt,
+    });
+    if (req.output_schema) {
+      const schemaStr =
+        typeof req.output_schema === "string"
+          ? req.output_schema
+          : JSON.stringify(req.output_schema, null, 2);
+      promptBody += `\n\nYou MUST respond with valid JSON matching this JSON Schema:\n${schemaStr}`;
+    }
+
+    if (promptBody.length > 60000) {
+      const created = createTempFile("opencode-prompt", "prompt.md", promptBody);
+      cleanupPaths.push(created.dir);
+      args.push("-f", created.filePath);
+      promptBody = "Follow the complete instructions in the attached prompt.md file.";
+    } else if (promptBody.startsWith("-")) {
+      // Avoid leading hyphen colliding with CLI option parsing
+      promptBody = `\n${promptBody}`;
+    }
+
+    args.push(promptBody);
+
+    return {
+      bin,
+      args,
+      stdinText: null,
+      cwd: req.cwd,
+      env: buildChildEnv(req.env),
+      cleanupPaths,
+      outputFilePath: null,
+      parserMode: "jsonl",
+    };
+  },
+
+  createOutputParser() {
+    let sessionId = null;
+    const textChunks = [];
+    const seenFinalTexts = new Set();
+    const reasoningChunks = [];
+    const events = [];
+    const rawNonJsonLines = [];
+    const errors = [];
+    let sawJsonEvent = false;
+    let usage = null;
+    let cost = null;
+
+    function extractSessionId(ev) {
+      return (
+        ev.sessionID ||
+        ev.sessionId ||
+        ev.session_id ||
+        ev.part?.sessionID ||
+        ev.part?.sessionId ||
+        ev.properties?.sessionID ||
+        ev.properties?.sessionId ||
+        null
+      );
+    }
+
+    function pushText(txt, isSnapshot = false) {
+      if (!txt || typeof txt !== "string") return;
+      if (isSnapshot) {
+        if (seenFinalTexts.has(txt)) return;
+        seenFinalTexts.add(txt);
+      }
+      textChunks.push(txt);
+    }
+
+    return {
+      feedLine(line) {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+
+        let ev;
+        try {
+          ev = JSON.parse(trimmed);
+        } catch {
+          rawNonJsonLines.push(line);
+          return;
+        }
+        sawJsonEvent = true;
+
+        if (!sessionId) {
+          sessionId = extractSessionId(ev);
+        }
+
+        const type = ev.type || "";
+        const part = ev.part && typeof ev.part === "object" ? ev.part : null;
+
+        if (type === "error" || ev.error) {
+          const msg =
+            typeof ev.error === "string"
+              ? ev.error
+              : ev.error?.message || ev.message || JSON.stringify(ev);
+          errors.push(String(msg));
+          events.push({ type: "error", summary: String(msg), timestamp: new Date().toISOString() });
+          return;
+        }
+
+        if (type === "text") {
+          if (typeof ev.delta === "string") {
+            pushText(ev.delta, false);
+          } else if (typeof part?.text === "string") {
+            pushText(part.text, true);
+          } else if (typeof ev.text === "string") {
+            pushText(ev.text, true);
+          } else if (typeof ev.data === "string") {
+            pushText(ev.data, false);
+          }
+          return;
+        }
+
+        if (type === "reasoning" || part?.type === "reasoning") {
+          const r = ev.delta || part?.text || ev.text || ev.data;
+          if (typeof r === "string" && r) reasoningChunks.push(r);
+          return;
+        }
+
+        if (type === "tool_use" || part?.type === "tool") {
+          const toolName = part?.tool || ev.tool || part?.name || "tool";
+          events.push({
+            type: "tool_use",
+            summary: String(toolName),
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (type === "step_finish" || part?.tokens || ev.usage) {
+          if (part?.tokens) usage = part.tokens;
+          else if (ev.usage) usage = ev.usage;
+          if (part?.cost !== undefined) cost = part.cost;
+          else if (ev.cost !== undefined) cost = ev.cost;
+          return;
+        }
+
+        // Generic message container fallback
+        if (part?.type === "text" && typeof part.text === "string") {
+          pushText(part.text, true);
+        } else if (typeof ev.message?.content === "string") {
+          pushText(ev.message.content, true);
+        } else if (Array.isArray(ev.message?.parts)) {
+          for (const p of ev.message.parts) {
+            if (p?.type === "text" && typeof p.text === "string") {
+              pushText(p.text, true);
+            }
+          }
+        }
+      },
+
+      getLiveSessionId() {
+        return sessionId;
+      },
+
+      getLiveEvents() {
+        return events;
+      },
+
+      finalize({ stdout = "", stderr = "", exitCode } = {}) {
+        let text = textChunks.join("").trim();
+        if (!text && rawNonJsonLines.length > 0) {
+          text = rawNonJsonLines.join("\n").trim();
+        }
+        if (!text && !sawJsonEvent && errors.length === 0 && stdout.trim()) {
+          text = stdout.trim();
+        }
+        return {
+          text,
+          reasoning: reasoningChunks.join("").trim(),
+          sessionId,
+          usage: cost !== null ? { ...(usage || {}), cost } : usage,
+          stopReason: exitCode === 0 ? "EndTurn" : "Error",
+          error: errors.length > 0 ? errors.join("\n") : exitCode !== 0 ? stderr.trim() : null,
+          events,
+        };
+      },
+    };
+  },
+};

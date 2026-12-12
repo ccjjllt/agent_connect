@@ -1,0 +1,241 @@
+import readline from "node:readline";
+import { buildResourceList, buildResourceTemplates, createResourceReader } from "./resources.mjs";
+import { buildToolDefinitions, createToolDispatcher } from "./tools.mjs";
+
+const SUPPORTED_PROTOCOL_VERSIONS = [
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+  "2025-11-25",
+];
+
+const SERVER_INSTRUCTIONS = [
+  "Agent Connect bridges Antigravity CLI to codex-cli, opencode, and grok-cli as multi-agent subagents.",
+  "1) Call list_backends / list_models to check auth and pick any model or reasoning_effort freely.",
+  "2) Use run_agent for single tasks, or spawn_agent + wait_agents for parallel subagent delegation.",
+  "3) Set worktree: true when running parallel agents that modify files so each edits in an isolated git worktree.",
+  "4) Use send_to_agent to continue or fork an agent session across turns.",
+  "5) Use fanout_agents, collaborate (pipeline / review_loop / debate), and code_review for multi-model orchestration.",
+].join("\n");
+
+export function createMcpServer({
+  registry,
+  store,
+  runner,
+  orchestrator,
+  config,
+  input = process.stdin,
+  output = process.stdout,
+}) {
+  const tools = buildToolDefinitions();
+  const dispatchTool = createToolDispatcher({
+    registry,
+    store,
+    runner,
+    orchestrator,
+    config,
+  });
+  const resources = buildResourceList();
+  const resourceTemplates = buildResourceTemplates();
+  const readResource = createResourceReader({ registry, store, config });
+
+  const inFlightRequests = new Map(); // id -> { cancelled }
+  let closed = false;
+
+  function writeMessage(msg) {
+    if (closed) return;
+    try {
+      output.write(JSON.stringify(msg) + "\n");
+    } catch (err) {
+      process.stderr.write(`[agent-connect] Failed writing response: ${err.message}\n`);
+    }
+  }
+
+  function sendResult(id, result) {
+    writeMessage({ jsonrpc: "2.0", id, result });
+  }
+
+  function sendError(id, code, message, data) {
+    const errObj = { code, message };
+    if (data !== undefined) errObj.data = data;
+    writeMessage({ jsonrpc: "2.0", id, error: errObj });
+  }
+
+  async function handleRequest(msg) {
+    const { id, method, params } = msg;
+    const isNotification = id === undefined || id === null;
+
+    if (method === "notifications/initialized" || method === "initialized") {
+      return;
+    }
+
+    if (method === "notifications/cancelled") {
+      const targetId = params?.requestId;
+      if (targetId !== undefined && inFlightRequests.has(targetId)) {
+        inFlightRequests.get(targetId).cancelled = true;
+      }
+      return;
+    }
+
+    if (isNotification) {
+      return;
+    }
+
+    const reqState = { cancelled: false };
+    inFlightRequests.set(id, reqState);
+
+    try {
+      if (method === "initialize") {
+        const clientVersion = params?.protocolVersion;
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(clientVersion)
+          ? clientVersion
+          : "2025-03-26";
+        sendResult(id, {
+          protocolVersion,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
+          },
+          serverInfo: {
+            name: "agent-connect",
+            version: "0.1.0",
+          },
+          instructions: SERVER_INSTRUCTIONS,
+        });
+        return;
+      }
+
+      if (method === "ping") {
+        sendResult(id, {});
+        return;
+      }
+
+      if (method === "tools/list") {
+        sendResult(id, { tools });
+        return;
+      }
+
+      if (method === "tools/call") {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments || {};
+        if (!toolName) {
+          sendError(id, -32602, "Missing tool name");
+          return;
+        }
+        try {
+          const result = await dispatchTool(toolName, toolArgs);
+          if (reqState.cancelled) return;
+          sendResult(id, {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(result, null, 2),
+              },
+            ],
+            isError: false,
+          });
+        } catch (err) {
+          if (reqState.cancelled) return;
+          sendResult(id, {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    error: err.message || String(err),
+                    tool: toolName,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+            isError: true,
+          });
+        }
+        return;
+      }
+
+      if (method === "resources/list") {
+        sendResult(id, { resources });
+        return;
+      }
+
+      if (method === "resources/templates/list") {
+        sendResult(id, { resourceTemplates });
+        return;
+      }
+
+      if (method === "resources/read") {
+        const uri = params?.uri;
+        if (!uri) {
+          sendError(id, -32602, "Missing resource uri");
+          return;
+        }
+        try {
+          const result = await readResource(uri);
+          sendResult(id, result);
+        } catch (err) {
+          sendError(id, -32002, err.message || "Failed to read resource");
+        }
+        return;
+      }
+
+      sendError(id, -32601, `Method not found: ${method}`);
+    } finally {
+      inFlightRequests.delete(id);
+    }
+  }
+
+  function start() {
+    const rl = readline.createInterface({
+      input,
+      crlfDelay: Infinity,
+      terminal: false,
+    });
+
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch (err) {
+        sendError(null, -32700, `Parse error: ${err.message}`);
+        return;
+      }
+
+      if (Array.isArray(msg)) {
+        for (const item of msg) {
+          handleRequest(item).catch((err) => {
+            process.stderr.write(`[agent-connect] Unhandled error: ${err.stack || err.message}\n`);
+          });
+        }
+      } else {
+        handleRequest(msg).catch((err) => {
+          process.stderr.write(`[agent-connect] Unhandled error: ${err.stack || err.message}\n`);
+        });
+      }
+    });
+
+    const onClose = () => {
+      if (closed) return;
+      closed = true;
+      runner.cleanupAllRunning();
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
+    };
+
+    input.on("end", onClose);
+    input.on("close", onClose);
+
+    return {
+      stop: onClose,
+    };
+  }
+
+  return { start };
+}

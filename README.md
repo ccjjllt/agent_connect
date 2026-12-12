@@ -1,0 +1,82 @@
+# Agent Connect (`agent-connect`)
+
+Lightweight, zero-dependency MCP server + CLI + Antigravity skill bridging **Antigravity CLI (`agy`)** with **`codex-cli`**, **`opencode`**, and **`grok-cli`**, enabling subagent-style multi-agent orchestration with free model selection across backends.
+
+## Features
+
+- **Zero Runtime Dependencies**: Pure Node.js ESM (`>=20.0.0`), fast startup, stdio MCP transport.
+- **3 Terminal Agent Backends**:
+  - `codex` (`codex exec`, `codex exec resume/fork`, `codex review`, `-m`, `-c model_reasoning_effort=...`, `--output-schema`, `-i` images, sandboxing)
+  - `opencode` (`opencode run --format json`, 100+ models via `provider/model#variant`, `--agent build|plan|explore|general`, `--session/--fork`, `-f` files)
+  - `grok` (`grok --prompt-file ... --output-format streaming-json`, `-m`, `--reasoning-effort`, `-r/--fork-session`, `--permission-mode`, `--tools/--disallowed-tools`, `--json-schema`)
+- **Antigravity-Style Multi-Agent Subagents**:
+  - Sync (`run_agent`), async background (`spawn_agent` + `wait_agents` + `get_agent`), session continuation/forking (`send_to_agent`), and lifecycle management (`manage_agents`).
+- **Git Worktree Isolation**: Pass `worktree: true` on parallel writing agents so each edits safely in a temporary git worktree with automatic `git_summary` diff reporting.
+- **Rich Orchestration Tools**:
+  - `fanout_agents`: Parallel task execution or multi-model prompt broadcasting.
+  - `collaborate`: `pipeline` (stage handoffs), `review_loop` (author-reviewer iteration until approved), and `debate` (multi-round cross-critique + synthesis).
+  - `code_review`: Single or multi-model read-only review panel over uncommitted changes, branches, or commits.
+
+## Quick Start
+
+```bash
+# 1. Inspect installed CLIs, auth status, and available models
+node ./bin/agent-connect.mjs doctor
+node ./bin/agent-connect.mjs models all --query gpt
+
+# 2. Register MCP server and companion skill in Antigravity CLI
+node ./bin/agent-connect.mjs install-agy
+
+# 3. Verify Antigravity sees the MCP server
+agy mcp list
+```
+
+## CLI Reference
+
+- `agent-connect serve` (default): Start the MCP stdio server.
+- `agent-connect doctor [--json]`: Check `codex`, `opencode`, `grok`, auth status, and Antigravity integration.
+- `agent-connect models [codex|opencode|grok|all] [--query <q>] [--provider <p>] [--include-hidden] [--refresh]`: List and filter available models.
+- `agent-connect run <backend> --prompt "..." [--model ...] [--effort ...] [--cwd ...] [--mode ...] [--worktree]`: Run a single turn directly from terminal.
+- `agent-connect install-agy [--uninstall]`: Install or remove MCP server (`agy mcp add`) and skill (`~/.gemini/config/skills/agent-connect/SKILL.md`).
+
+## MCP Tools (11)
+
+1. `list_backends` — Check installed CLIs, versions, auth, and capabilities.
+2. `list_models` — Search models & reasoning effort options across all backends.
+3. `run_agent` — Synchronous single turn with model/effort/role/permission selection.
+4. `spawn_agent` — Background subagent launch returning `agent_id` immediately.
+5. `send_to_agent` — Resume or fork an agent session (optionally switching model).
+6. `wait_agents` — Wait for `all` or `any` background agents without polling.
+7. `get_agent` — Inspect status, output, events, turn history, and git diff.
+8. `manage_agents` — List, cancel, cleanup worktree, remove, or prune agents.
+9. `fanout_agents` — Parallel heterogeneous tasks or broadcast prompt to multiple models.
+10. `collaborate` — Multi-agent `pipeline`, `review_loop`, or `debate`.
+11. `code_review` — Read-only single or multi-model diff review.
+
+## MCP Resources (3)
+
+- `bridge://status`
+- `bridge://agents`
+- `bridge://agents/{agent_id}`
+
+## Configuration (Optional)
+
+Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to override defaults:
+
+```json
+{
+  "defaultTimeoutMs": 300000,
+  "maxConcurrency": 4,
+  "defaultPermissionMode": "workspace_write",
+  "backends": {
+    "codex": { "defaultModel": "gpt-6.2-sol" },
+    "opencode": { "standalone": false },
+    "grok": {}
+  }
+}
+```
+
+## Troubleshooting
+
+- **Grok reports not authenticated**: Run `grok login` in your terminal to sign in; `codex` and `opencode` remain immediately usable in the meantime.
+- **Permission stalls**: Use `permission_mode: "read_only"` for analysis/reviews or `"workspace_write"` / `"auto_approve"` for autonomous edits.

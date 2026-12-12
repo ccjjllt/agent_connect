@@ -1,0 +1,18 @@
+{
+  "name": "agent-connect",
+  "version": "0.1.0",
+  "description": "Lightweight zero-dependency MCP bridge and multi-agent orchestrator connecting Antigravity CLI with codex-cli, opencode, and grok-cli.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agent-connect": "./bin/agent-connect.mjs"
+  },
+  "scripts": {
+    "serve": "node ./bin/agent-connect.mjs serve",
+    "doctor": "node ./bin/agent-connect.mjs doctor",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {}
+}
