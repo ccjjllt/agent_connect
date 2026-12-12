@@ -246,7 +246,7 @@ export const opencodeBackend = {
 
     const perm = normalizePermissionMode(
       req.permission_mode,
-      config.defaultPermissionMode || "workspace_write"
+      config.defaultPermissionMode || "auto_approve"
     );
     const cleanupPaths = [];
     const args = ["run", "--format", "json"];

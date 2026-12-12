@@ -74,7 +74,7 @@ Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to overrid
   "defaultTimeoutMs": 600000,
   "defaultWaitTimeoutMs": 120000,
   "maxConcurrency": 4,
-  "defaultPermissionMode": "workspace_write",
+  "defaultPermissionMode": "auto_approve",
   "backends": {
     "codex": { "defaultModel": "gpt-6.2-sol" },
     "opencode": { "standalone": false },
@@ -86,4 +86,4 @@ Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to overrid
 ## Troubleshooting
 
 - **Grok reports not authenticated**: Run `grok login` in your terminal to sign in; `codex` and `opencode` remain immediately usable in the meantime.
-- **Permission stalls**: Use `permission_mode: "read_only"` for analysis/reviews or `"workspace_write"` / `"auto_approve"` for autonomous edits.
+- **Permission modes**: Default is `"auto_approve"` (non-blocking subagent execution matching Antigravity subagents). Use `permission_mode: "read_only"` for audits/reviews or `"full_access"` for unsandboxed runs.

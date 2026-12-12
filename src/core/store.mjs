@@ -185,7 +185,7 @@ export function createAgentStore({
       reasoning_effort: fields.reasoning_effort || null,
       context_window: fields.context_window ?? null,
       agent_profile: fields.agent_profile || null,
-      permission_mode: fields.permission_mode || "workspace_write",
+      permission_mode: fields.permission_mode || "auto_approve",
       cwd: fields.cwd,
       worktree: fields.worktree || null,
       session_id: fields.session_id || null,

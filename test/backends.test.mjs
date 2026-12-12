@@ -175,6 +175,14 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.ok(invReview.args.includes("main"));
     assert.equal(invReview.parserMode, "plain");
     cleanupPaths(invReview.cleanupPaths);
+
+    // 5. Default permission_mode -> auto_approve (--approve-for-me)
+    const invDefault = await codexBackend.buildInvocation(
+      { cwd, prompt: "Implement feature", model: "gpt-6.2-sol" },
+      { config, isGitRepo: true }
+    );
+    assert.ok(invDefault.args.includes("--approve-for-me"));
+    cleanupPaths(invDefault.cleanupPaths);
   } finally {
     cleanupPaths([fake.dir, cwd]);
   }
@@ -234,6 +242,16 @@ test("opencode buildInvocation & parser handle models, agents, sessions, and JSO
     assert.ok(inv.args.includes("/tmp/a.ts"));
     assert.equal(inv.args[inv.args.length - 1].startsWith("\n-"), true);
     cleanupPaths(inv.cleanupPaths);
+
+    // Default permission_mode -> auto_approve (--agent build --auto)
+    const invDefault = await opencodeBackend.buildInvocation(
+      { cwd, prompt: "Edit file" },
+      { config }
+    );
+    assert.ok(invDefault.args.includes("--agent"));
+    assert.equal(invDefault.args[invDefault.args.indexOf("--agent") + 1], "build");
+    assert.ok(invDefault.args.includes("--auto"));
+    cleanupPaths(invDefault.cleanupPaths);
 
     const parser = opencodeBackend.createOutputParser();
     parser.feedLine(JSON.stringify({ type: "reasoning", sessionID: "ses_99", delta: "Thinking..." }));
@@ -301,6 +319,19 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     assert.ok(inv.args.includes("--json-schema"));
     assert.ok(inv.args.includes("--max-turns"));
     cleanupPaths(inv.cleanupPaths);
+
+    // Default permission_mode -> auto_approve + ask_user_question disallowed
+    const invDefault = await grokBackend.buildInvocation(
+      { cwd, prompt: "Implement helper", model: "grok-4.7" },
+      { config }
+    );
+    assert.ok(invDefault.args.includes("--permission-mode"));
+    assert.equal(invDefault.args[invDefault.args.indexOf("--permission-mode") + 1], "auto");
+    assert.ok(invDefault.args.includes("--always-approve"));
+    const disIdx = invDefault.args.indexOf("--disallowed-tools");
+    assert.ok(disIdx !== -1);
+    assert.match(invDefault.args[disIdx + 1], /ask_user_question/);
+    cleanupPaths(invDefault.cleanupPaths);
 
     const parser = grokBackend.createOutputParser();
     parser.feedLine(JSON.stringify({ type: "thought", data: "Analyzing..." }));

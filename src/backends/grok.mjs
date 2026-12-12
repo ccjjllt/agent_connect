@@ -328,7 +328,7 @@ export const grokBackend = {
 
     const perm = normalizePermissionMode(
       req.permission_mode,
-      config.defaultPermissionMode || "workspace_write"
+      config.defaultPermissionMode || "auto_approve"
     );
     const cleanupPaths = [];
 
@@ -394,11 +394,17 @@ export const grokBackend = {
       args.push("--permission-mode", "plan");
       disallowed.push("run_terminal_cmd", "StrReplace", "search_replace", "write", "Delete");
     } else if (perm === "workspace_write") {
-      args.push("--permission-mode", "acceptEdits", "--sandbox", "enabled");
+      args.push("--permission-mode", "acceptEdits", "--sandbox", "enabled", "--always-approve");
     } else if (perm === "auto_approve") {
       args.push("--permission-mode", "auto", "--always-approve");
     } else if (perm === "full_access") {
       args.push("--permission-mode", "bypassPermissions", "--always-approve");
+    }
+
+    const explicitlyAllowsQuestion =
+      Array.isArray(req.allowed_tools) && req.allowed_tools.includes("ask_user_question");
+    if (!explicitlyAllowsQuestion && !disallowed.includes("ask_user_question")) {
+      disallowed.push("ask_user_question");
     }
 
     if (Array.isArray(req.allowed_tools) && req.allowed_tools.length > 0) {

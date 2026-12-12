@@ -9,7 +9,7 @@ export const DEFAULT_CONFIG = {
   maxStoredAgents: 200,
   maxEventBuffer: 200,
   maxResponseChars: 40000,
-  defaultPermissionMode: "workspace_write",
+  defaultPermissionMode: "auto_approve",
   backends: {
     codex: {},
     opencode: {

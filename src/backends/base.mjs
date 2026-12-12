@@ -10,7 +10,7 @@ export const PERMISSION_MODES = [
   "full_access",
 ];
 
-export function normalizePermissionMode(mode, fallback = "workspace_write") {
+export function normalizePermissionMode(mode, fallback = "auto_approve") {
   if (!mode) return fallback;
   const val = String(mode).trim().toLowerCase();
   if (PERMISSION_MODES.includes(val)) return val;

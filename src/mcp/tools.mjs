@@ -42,7 +42,7 @@ export function buildToolDefinitions() {
     permission_mode: {
       type: "string",
       enum: permEnum,
-      description: "Normalized safety/approval policy. Default 'workspace_write'. Use 'read_only' for audits/reviews.",
+      description: "Normalized safety/approval policy. Default 'auto_approve' for full autonomous subagent execution. Use 'read_only' for audits/reviews.",
     },
     cwd: {
       type: "string",

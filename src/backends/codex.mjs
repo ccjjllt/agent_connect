@@ -170,7 +170,7 @@ export const codexBackend = {
     const gitRepo = ctx.isGitRepo !== undefined ? ctx.isGitRepo : await isGitRepo(cwd);
     const perm = normalizePermissionMode(
       req.permission_mode,
-      config.defaultPermissionMode || "workspace_write"
+      config.defaultPermissionMode || "auto_approve"
     );
     const model = req.model || config?.backends?.codex?.defaultModel;
     const effort = req.reasoning_effort;

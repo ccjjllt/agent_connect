@@ -68,7 +68,7 @@ export function createRunner({ registry, store, config }) {
           agent_profile: req.agent_profile || record.agent_profile,
           permission_mode: normalizePermissionMode(
             req.permission_mode || record.permission_mode,
-            config.defaultPermissionMode || "workspace_write"
+            config.defaultPermissionMode || "auto_approve"
           ),
           session_id: isResume ? req.session_id || record.session_id : undefined,
         },
@@ -317,7 +317,7 @@ export function createRunner({ registry, store, config }) {
     const contextWindow = parseContextWindow(req.context_window);
     const perm = normalizePermissionMode(
       req.permission_mode,
-      config.defaultPermissionMode || "workspace_write"
+      config.defaultPermissionMode || "auto_approve"
     );
 
     let worktree = null;
@@ -532,7 +532,7 @@ export function createRunner({ registry, store, config }) {
         agent_profile: req.agent_profile || sourceRecord?.agent_profile || null,
         permission_mode: normalizePermissionMode(
           req.permission_mode || sourceRecord?.permission_mode,
-          config.defaultPermissionMode || "workspace_write"
+          config.defaultPermissionMode || "auto_approve"
         ),
         cwd,
         worktree,
@@ -550,7 +550,7 @@ export function createRunner({ registry, store, config }) {
         context_window: nextContextWindow,
         permission_mode: normalizePermissionMode(
           req.permission_mode || sourceRecord.permission_mode,
-          config.defaultPermissionMode || "workspace_write"
+          config.defaultPermissionMode || "auto_approve"
         ),
       });
     }
