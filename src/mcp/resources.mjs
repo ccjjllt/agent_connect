@@ -40,6 +40,7 @@ export function createResourceReader({ registry, store, config }) {
                 server: "agent-connect",
                 version: "0.1.0",
                 running_agents: store.runningCount,
+                queued_agents: store.queuedCount,
                 stored_agents: store.totalCount,
                 default_permission_mode: config.defaultPermissionMode,
                 max_concurrency: config.maxConcurrency,
@@ -55,7 +56,7 @@ export function createResourceReader({ registry, store, config }) {
 
     if (uri === "bridge://agents") {
       const items = store.list({ limit: 50 }).map((r) =>
-        store.summarize(r, { maxOutputChars: 1200, includeEvents: false })
+        store.summarize(r, { compact: true })
       );
       return {
         contents: [

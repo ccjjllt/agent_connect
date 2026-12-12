@@ -122,6 +122,25 @@ export function createMcpServer({
           sendError(id, -32602, "Missing tool name");
           return;
         }
+        const progressToken = params?._meta?.progressToken;
+        let progressTick = 0;
+        let progressTimer = null;
+        if (progressToken !== undefined && progressToken !== null) {
+          progressTimer = setInterval(() => {
+            if (closed || reqState.cancelled) return;
+            progressTick += 1;
+            writeMessage({
+              jsonrpc: "2.0",
+              method: "notifications/progress",
+              params: {
+                progressToken,
+                progress: progressTick,
+                message: `Running ${toolName}...`,
+              },
+            });
+          }, 15000);
+          progressTimer.unref();
+        }
         try {
           const result = await dispatchTool(toolName, toolArgs);
           if (reqState.cancelled) return;
@@ -152,6 +171,8 @@ export function createMcpServer({
             ],
             isError: true,
           });
+        } finally {
+          if (progressTimer) clearInterval(progressTimer);
         }
         return;
       }

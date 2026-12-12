@@ -56,6 +56,7 @@ export function createOrchestrator({ runner, store, config }) {
         name: t.name || `fanout-${idx + 1}`,
         cwd: t.cwd || req.cwd,
         permission_mode: t.permission_mode || req.permission_mode,
+        context_window: t.context_window ?? req.context_window,
         timeout_ms: t.timeout_ms ?? req.timeout_ms,
         worktree: t.worktree ?? req.worktree,
         ...t,
@@ -69,6 +70,7 @@ export function createOrchestrator({ runner, store, config }) {
         prompt: tgt.prompt || req.prompt,
         cwd: tgt.cwd || req.cwd,
         permission_mode: tgt.permission_mode || req.permission_mode,
+        context_window: tgt.context_window ?? req.context_window,
         timeout_ms: tgt.timeout_ms ?? req.timeout_ms,
         worktree: tgt.worktree ?? req.worktree,
         ...tgt,
@@ -77,59 +79,72 @@ export function createOrchestrator({ runner, store, config }) {
       throw new Error("fanout_agents requires either `tasks` or `prompt` + `targets`.");
     }
 
+    const concurrency = Math.max(1, Number(req.concurrency || config.maxConcurrency || 4));
+    const failFast = Boolean(req.fail_fast);
+    let aborted = false;
+    let launchedIds = [];
+
+    const handles = await runner.spawnBatch(taskList, {
+      concurrency,
+      onItemDone: async (finished) => {
+        if (failFast && finished.status !== "completed" && !aborted) {
+          aborted = true;
+          for (const otherId of launchedIds) {
+            if (otherId === finished.agent_id) continue;
+            const other = store.get(otherId);
+            if (other && (other.status === "running" || other.status === "queued")) {
+              try {
+                runner.cancelAgent(otherId, "Cancelled due to fail_fast");
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      },
+    });
+    launchedIds = handles.map((h) => h.agent_id);
+
     if (req.wait === false) {
-      const handles = [];
-      for (const task of taskList) {
-        const handle = await runner.spawnAgent(task);
-        handles.push(handle);
-      }
       return {
         mode: "async",
+        concurrency,
         launched_count: handles.length,
-        agent_ids: handles.map((h) => h.agent_id),
+        agent_ids: launchedIds,
         agents: handles,
       };
     }
 
-    const concurrency = req.concurrency || config.maxConcurrency || 4;
-    const failFast = Boolean(req.fail_fast);
-    let aborted = false;
-    const activeIds = new Set();
+    const waitTimeoutMs =
+      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
+        ? Number(req.wait_timeout_ms)
+        : config.defaultWaitTimeoutMs ?? 120000;
 
-    const results = await mapWithConcurrency(taskList, concurrency, async (task) => {
-      if (aborted) {
-        return {
-          name: task.name,
-          backend: task.backend,
-          model: task.model || null,
-          status: "skipped",
-          error: "Skipped due to fail_fast",
-        };
-      }
-      const handle = await runner.spawnAgent(task);
-      activeIds.add(handle.agent_id);
-      const finished = await store.waitForOne(
-        handle.agent_id,
-        task.timeout_ms ?? config.defaultTimeoutMs ?? 300000
-      );
-      activeIds.delete(handle.agent_id);
-
-      const summary = store.summarize(finished, {
-        maxOutputChars: config.maxResponseChars,
-      });
-
-      if (failFast && finished.status !== "completed") {
-        aborted = true;
-        for (const otherId of activeIds) {
-          try {
-            runner.cancelAgent(otherId, "Cancelled due to fail_fast");
-          } catch {
-            // ignore
-          }
-        }
-      }
-      return summary;
+    const waitRes = await store.waitForMany(launchedIds, {
+      mode: "all",
+      timeout_ms: waitTimeoutMs,
     });
+
+    const compact = Boolean(req.compact);
+    const results = launchedIds.map((id) =>
+      store.summarize(store.get(id), {
+        maxOutputChars: config.maxResponseChars,
+        compact,
+      })
+    );
+
+    if (waitRes.pending.length > 0) {
+      return {
+        mode: "sync",
+        partial_timeout: true,
+        total: results.length,
+        completed_count: waitRes.completed.length,
+        pending_count: waitRes.pending.length,
+        pending_agent_ids: waitRes.pending.map((p) => p.agent_id),
+        results,
+        hint: "Some agents are still running in background (avoided MCP call timeout). Call wait_agents with pending_agent_ids to collect them without losing completed results.",
+      };
+    }
 
     const succeeded = results.filter((r) => r.status === "completed").length;
     const failed = results.length - succeeded;
@@ -175,8 +190,10 @@ export function createOrchestrator({ runner, store, config }) {
         ...stage,
         name: stageName,
         cwd: stage.cwd || req.cwd,
+        context_window: stage.context_window ?? req.context_window,
         prompt,
         timeout_ms: stage.timeout_ms ?? req.timeout_ms,
+        wait_timeout_ms: 0,
       });
 
       stageResults.push({
@@ -231,8 +248,10 @@ export function createOrchestrator({ runner, store, config }) {
           name: req.author.name || "author",
           role: req.author.role || "Implementation Author",
           cwd: req.author.cwd || req.cwd,
+          context_window: req.author.context_window ?? req.context_window,
           prompt: task,
           timeout_ms: req.author.timeout_ms ?? req.timeout_ms,
+          wait_timeout_ms: 0,
         });
       } else {
         const revisionPrompt =
@@ -244,7 +263,9 @@ export function createOrchestrator({ runner, store, config }) {
           prompt: revisionPrompt,
           model: req.author.model,
           reasoning_effort: req.author.reasoning_effort,
+          context_window: req.author.context_window ?? req.context_window,
           timeout_ms: req.author.timeout_ms ?? req.timeout_ms,
+          wait_timeout_ms: 0,
         });
       }
 
@@ -279,8 +300,10 @@ export function createOrchestrator({ runner, store, config }) {
           role: req.reviewer.role || "Strict Code Reviewer",
           permission_mode: req.reviewer.permission_mode || "read_only",
           cwd: authorResult.worktree?.path || req.reviewer.cwd || req.cwd,
+          context_window: req.reviewer.context_window ?? req.context_window,
           prompt: reviewPrompt,
           timeout_ms: req.reviewer.timeout_ms ?? req.timeout_ms,
+          wait_timeout_ms: 0,
         });
       } else {
         reviewerResult = await runner.sendToAgent({
@@ -288,7 +311,9 @@ export function createOrchestrator({ runner, store, config }) {
           prompt: reviewPrompt,
           model: req.reviewer.model,
           reasoning_effort: req.reviewer.reasoning_effort,
+          context_window: req.reviewer.context_window ?? req.context_window,
           timeout_ms: req.reviewer.timeout_ms ?? req.timeout_ms,
+          wait_timeout_ms: 0,
         });
       }
 
@@ -353,8 +378,10 @@ export function createOrchestrator({ runner, store, config }) {
         role: p.role || `Panelist ${idx + 1}`,
         permission_mode: p.permission_mode || "read_only",
         cwd: p.cwd || req.cwd,
+        context_window: p.context_window ?? req.context_window,
         prompt: r1Prompt,
         timeout_ms: p.timeout_ms ?? req.timeout_ms,
+        wait_timeout_ms: 0,
       });
     });
 
@@ -398,6 +425,7 @@ export function createOrchestrator({ runner, store, config }) {
             agent_id: prev.agent_id,
             prompt: critiquePrompt,
             timeout_ms: p.timeout_ms ?? req.timeout_ms,
+            wait_timeout_ms: 0,
           });
         }
         return runner.runAgent({
@@ -405,8 +433,10 @@ export function createOrchestrator({ runner, store, config }) {
           name: p.name || `debater-${idx + 1}`,
           permission_mode: p.permission_mode || "read_only",
           cwd: p.cwd || req.cwd,
+          context_window: p.context_window ?? req.context_window,
           prompt: `Topic:\n${topic}\n\nYour previous position:\n${prev.output_text}\n\n${critiquePrompt}`,
           timeout_ms: p.timeout_ms ?? req.timeout_ms,
+          wait_timeout_ms: 0,
         });
       });
 
@@ -438,12 +468,14 @@ export function createOrchestrator({ runner, store, config }) {
         role: req.synthesizer.role || "Final Arbiter & Synthesizer",
         permission_mode: req.synthesizer.permission_mode || "read_only",
         cwd: req.synthesizer.cwd || req.cwd,
+        context_window: req.synthesizer.context_window ?? req.context_window,
         prompt:
           `Synthesize the multi-agent debate on the topic below.\n\n` +
           `<topic>\n${topic}\n</topic>\n\n` +
           `<panelist_positions>\n${allPositions}\n</panelist_positions>\n\n` +
           `Summarize consensus points, key disagreements, risks, and give a clear decisive final recommendation.`,
         timeout_ms: req.synthesizer.timeout_ms ?? req.timeout_ms,
+        wait_timeout_ms: 0,
       });
     }
 
@@ -553,6 +585,7 @@ export function createOrchestrator({ runner, store, config }) {
         backend: rev.backend,
         model: rev.model,
         reasoning_effort: rev.reasoning_effort,
+        context_window: rev.context_window ?? req.context_window,
         role: rev.role || "Code Reviewer",
         permission_mode: "read_only",
         cwd,
@@ -574,6 +607,7 @@ export function createOrchestrator({ runner, store, config }) {
       tasks,
       concurrency: req.concurrency || config.maxConcurrency || 4,
       wait: true,
+      wait_timeout_ms: req.wait_timeout_ms,
     });
 
     return {
@@ -581,6 +615,8 @@ export function createOrchestrator({ runner, store, config }) {
       cwd,
       status_short: statusText,
       diff_stat: statText,
+      partial_timeout: Boolean(fanoutRes.partial_timeout),
+      pending_agent_ids: fanoutRes.pending_agent_ids || [],
       reviews: fanoutRes.results,
     };
   }

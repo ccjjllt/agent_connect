@@ -88,6 +88,9 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
     }
+    const runTool = toolsList.result.tools.find((t) => t.name === "run_agent");
+    assert.ok(runTool.inputSchema.properties.context_window);
+    assert.ok(runTool.inputSchema.properties.wait_timeout_ms);
 
     // 5. resources/list & resources/read
     const resList = await sendRpc(4, "resources/list", {});
@@ -98,10 +101,11 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     assert.equal(statusJson.server, "agent-connect");
     assert.equal(statusJson.backends.length, 3);
 
-    // 6. tools/call list_backends & list_models
+    // 6. tools/call list_backends & list_models (including _meta.progressToken)
     const backendsCall = await sendRpc(6, "tools/call", {
       name: "list_backends",
       arguments: {},
+      _meta: { progressToken: "tok_1" },
     });
     assert.equal(backendsCall.result.isError, false);
     const backendsData = JSON.parse(backendsCall.result.content[0].text);

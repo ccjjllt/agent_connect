@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const ANSI = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  cyan: "\x1b[36m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  red: "\x1b[31m",
+  magenta: "\x1b[35m",
+  blue: "\x1b[34m",
+  gray: "\x1b[90m",
+};
+
+function getLiveJsonPath() {
+  const home = process.env.AGENT_CONNECT_HOME
+    ? path.resolve(process.env.AGENT_CONNECT_HOME)
+    : path.join(os.homedir(), ".agent-connect");
+  return path.join(home, "live.json");
+}
+
+function readStdinQuick(maxWaitMs = 80) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) {
+      resolve("");
+      return;
+    }
+    let buf = "";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.removeAllListeners("data");
+      process.stdin.removeAllListeners("end");
+      process.stdin.removeAllListeners("error");
+      try {
+        process.stdin.pause();
+      } catch {
+        // ignore
+      }
+      resolve(buf);
+    };
+    const timer = setTimeout(finish, maxWaitMs);
+    timer.unref();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+      const trimmed = buf.trim();
+      if (trimmed.endsWith("}")) {
+        try {
+          JSON.parse(trimmed);
+          finish();
+        } catch {
+          // wait for rest of payload
+        }
+      }
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+    process.stdin.resume();
+  });
+}
+
+function isPidAlive(pid) {
+  if (!pid || typeof pid !== "number" || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function formatDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 10) return `${secs.toFixed(1)}s`;
+  const totalSec = Math.round(secs);
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return `${mins}m${String(rem).padStart(2, "0")}s`;
+}
+
+function formatContextShort(tokens) {
+  if (!tokens || typeof tokens !== "number") return "";
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}m` : `${m.toFixed(1)}m`;
+  }
+  if (tokens >= 1000) {
+    return `${Math.round(tokens / 1000)}k`;
+  }
+  return String(tokens);
+}
+
+function compactText(text, maxLen = 48) {
+  if (!text) return "";
+  const oneLine = String(text).replace(/\s+/g, " ").trim();
+  if (!oneLine) return "";
+  if (oneLine.length <= maxLen) return oneLine;
+  return oneLine.slice(0, Math.max(1, maxLen - 1)) + "…";
+}
+
+function truncateAnsi(str, maxVisibleWidth) {
+  const limit = Math.max(20, maxVisibleWidth);
+  let visible = 0;
+  let out = "";
+  let i = 0;
+  let sawAnsi = false;
+
+  while (i < str.length) {
+    if (str.charCodeAt(i) === 27 && str[i + 1] === "[") {
+      const mEnd = str.indexOf("m", i);
+      if (mEnd !== -1) {
+        out += str.slice(i, mEnd + 1);
+        sawAnsi = true;
+        i = mEnd + 1;
+        continue;
+      }
+    }
+    if (visible >= limit - 1) {
+      // Check if remaining string has at most 1 visible char
+      const restVisible = str.slice(i).replace(/\x1b\[[0-9;]*m/g, "");
+      if (restVisible.length <= 1) {
+        out += str.slice(i);
+        break;
+      }
+      out += "…";
+      if (sawAnsi) out += ANSI.reset;
+      return out;
+    }
+    out += str[i];
+    visible += 1;
+    i += 1;
+  }
+  return out;
+}
+
+function statusBadge(status) {
+  switch (status) {
+    case "running":
+      return `${ANSI.cyan}●${ANSI.reset}`;
+    case "queued":
+      return `${ANSI.yellow}◌${ANSI.reset}`;
+    case "completed":
+      return `${ANSI.green}✓${ANSI.reset}`;
+    case "failed":
+    case "timed_out":
+      return `${ANSI.red}✗${ANSI.reset}`;
+    default:
+      return `${ANSI.gray}⊘${ANSI.reset}`;
+  }
+}
+
+function backendColor(backend) {
+  if (backend === "codex") return ANSI.green;
+  if (backend === "opencode") return ANSI.blue;
+  if (backend === "grok") return ANSI.magenta;
+  return ANSI.cyan;
+}
+
+function formatModelTag(agent) {
+  let model = agent.model || "default";
+  if (agent.backend === "opencode" && model.includes("/")) {
+    model = model.slice(model.indexOf("/") + 1);
+  }
+  const effort =
+    agent.reasoning_effort && !model.includes(`#${agent.reasoning_effort}`)
+      ? agent.backend === "opencode"
+        ? `#${agent.reasoning_effort}`
+        : `·${agent.reasoning_effort}`
+      : "";
+  const ctx = agent.context_window ? `·${formatContextShort(agent.context_window)}` : "";
+  return `${model}${effort}${ctx}`;
+}
+
+function formatAgentLine(agent, nowMs, termWidth) {
+  const glyph = statusBadge(agent.status);
+  const bColor = backendColor(agent.backend);
+  const backendTag = `${bColor}[${agent.backend}]${ANSI.reset}`;
+  const modelTag = `${ANSI.bold}${formatModelTag(agent)}${ANSI.reset}`;
+
+  const label =
+    agent.role || (agent.name && agent.name !== agent.agent_id ? agent.name : "");
+  const labelPart = label ? ` ${ANSI.dim}(${compactText(label, 18)})${ANSI.reset}` : "";
+
+  let timingMs = agent.duration_ms;
+  if (agent.status === "running" || agent.status === "queued") {
+    const refTs = Date.parse(agent.started_at || agent.created_at || 0);
+    if (Number.isFinite(refTs)) timingMs = Math.max(0, nowMs - refTs);
+  }
+  const timingStr = formatDuration(timingMs);
+  const badges = [];
+  if (timingStr) badges.push(timingStr);
+  if (agent.worktree_branch) badges.push("wt");
+  if (agent.turn_count && agent.turn_count > 1) badges.push(`T${agent.turn_count}`);
+  const metaPart = badges.length > 0 ? ` ${ANSI.gray}${badges.join("·")}${ANSI.reset}` : "";
+
+  let activity = "";
+  if (agent.status === "running") {
+    if (agent.last_event?.summary) {
+      activity = ` ${ANSI.dim}→ ${compactText(agent.last_event.summary, 36)}${ANSI.reset}`;
+    } else if (agent.output_preview) {
+      activity = ` ${ANSI.dim}→ ${compactText(agent.output_preview, 36)}${ANSI.reset}`;
+    } else {
+      activity = ` ${ANSI.dim}→ working…${ANSI.reset}`;
+    }
+  } else if (agent.status === "queued") {
+    activity = ` ${ANSI.yellow}queued${ANSI.reset}`;
+  } else if (agent.status === "failed" || agent.status === "timed_out") {
+    const errTxt = agent.error_preview || agent.status;
+    activity = ` ${ANSI.red}${compactText(errTxt, 40)}${ANSI.reset}`;
+  } else if (agent.status === "completed") {
+    if (agent.output_preview) {
+      activity = ` ${ANSI.dim}→ ${compactText(agent.output_preview, 38)}${ANSI.reset}`;
+    } else {
+      activity = ` ${ANSI.green}done${ANSI.reset}`;
+    }
+  } else {
+    activity = ` ${ANSI.gray}${agent.status}${ANSI.reset}`;
+  }
+
+  const idPart = ` ${ANSI.gray}${agent.agent_id}${ANSI.reset}`;
+  const rawLine = `  ${glyph} ${backendTag} ${modelTag}${labelPart}${metaPart}${activity}${idPart}`;
+  return truncateAnsi(rawLine, termWidth);
+}
+
+async function main() {
+  const rawStdin = await readStdinQuick(80);
+  let termWidth = Number(process.env.COLUMNS || 100);
+  if (rawStdin.trim()) {
+    try {
+      const payload = JSON.parse(rawStdin.trim());
+      if (typeof payload?.terminal_width === "number" && payload.terminal_width > 0) {
+        termWidth = payload.terminal_width;
+      }
+    } catch {
+      // ignore invalid stdin payload
+    }
+  }
+  termWidth = Math.max(40, Math.min(240, Math.floor(termWidth)));
+
+  const liveFile = getLiveJsonPath();
+  if (!fs.existsSync(liveFile)) {
+    return;
+  }
+
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(liveFile, "utf8"));
+  } catch {
+    return;
+  }
+
+  const entries = Array.isArray(data?.agents) ? data.agents : [];
+  if (entries.length === 0) return;
+
+  const nowMs = Date.now();
+  const recentSec = Math.max(
+    0,
+    Number(process.env.AGENT_CONNECT_STATUSLINE_RECENT_SEC ?? 180)
+  );
+  const recentWindowMs = recentSec * 1000;
+
+  const active = [];
+  const recent = [];
+
+  for (const agent of entries) {
+    if (!agent || !agent.agent_id) continue;
+    if (agent.status === "running" || agent.status === "queued") {
+      if (isPidAlive(agent.host_pid)) {
+        active.push(agent);
+      }
+    } else {
+      const finTs = Date.parse(agent.finished_at || agent.created_at || 0);
+      if (Number.isFinite(finTs) && nowMs - finTs <= recentWindowMs) {
+        recent.push(agent);
+      }
+    }
+  }
+
+  const shownRecent = recent.slice(0, active.length > 0 ? 3 : 4);
+  const displayList = [...active, ...shownRecent];
+  if (displayList.length === 0) return;
+
+  const runningCount = active.filter((a) => a.status === "running").length;
+  const queuedCount = active.filter((a) => a.status === "queued").length;
+  const doneCount = shownRecent.length;
+
+  const summaryParts = [];
+  if (runningCount > 0) summaryParts.push(`${ANSI.cyan}${runningCount} running${ANSI.reset}`);
+  if (queuedCount > 0) summaryParts.push(`${ANSI.yellow}${queuedCount} queued${ANSI.reset}`);
+  if (doneCount > 0) summaryParts.push(`${ANSI.green}${doneCount} recent${ANSI.reset}`);
+
+  const header = truncateAnsi(
+    `${ANSI.bold}${ANSI.cyan}⚡ Agent Connect${ANSI.reset} ${ANSI.gray}(${summaryParts.join(`${ANSI.gray} · `)}${ANSI.gray})${ANSI.reset}`,
+    termWidth
+  );
+
+  const maxRows = 6;
+  const visibleRows = displayList.slice(0, maxRows);
+  const hiddenCount = displayList.length - visibleRows.length;
+
+  const lines = [header, ...visibleRows.map((a) => formatAgentLine(a, nowMs, termWidth))];
+  if (hiddenCount > 0) {
+    lines.push(truncateAnsi(`  ${ANSI.gray}+${hiddenCount} more agent(s)${ANSI.reset}`, termWidth));
+  }
+
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+main().catch(() => {
+  // Never fail non-zero so Antigravity statusLine circuit breaker never trips
+});

@@ -22,6 +22,11 @@ export function buildToolDefinitions() {
       type: "string",
       description: "Reasoning depth/effort when supported by the backend/model (e.g. 'low', 'medium', 'high', 'xhigh', 'max').",
     },
+    context_window: {
+      oneOf: [{ type: "integer" }, { type: "string" }],
+      description:
+        "Optional context window size in tokens or shorthand (e.g. 500000 or '500k'). Supported by codex (-c model_context_window) and grok (isolated config overlay).",
+    },
     role: {
       type: "string",
       description: "Optional role persona for multi-agent coordination (e.g. 'Security Auditor', 'Test Engineer').",
@@ -77,7 +82,12 @@ export function buildToolDefinitions() {
     },
     timeout_ms: {
       type: "integer",
-      description: "Execution timeout in milliseconds (default 300000).",
+      description: "Execution timeout in milliseconds (default 600000).",
+    },
+    wait_timeout_ms: {
+      type: "integer",
+      description:
+        "Max milliseconds to wait inside this MCP tool call before returning still_running=true (default 120000, prevents 3-minute MCP RPC timeouts; set 0 to wait indefinitely).",
     },
     name: {
       type: "string",
@@ -195,6 +205,10 @@ export function buildToolDefinitions() {
           },
           model: { type: "string" },
           reasoning_effort: { type: "string" },
+          context_window: {
+            oneOf: [{ type: "integer" }, { type: "string" }],
+            description: "Optional context window override (e.g. 500000 or '500k').",
+          },
           permission_mode: { type: "string", enum: permEnum },
           cwd: { type: "string" },
           worktree: { type: "boolean" },
@@ -202,6 +216,7 @@ export function buildToolDefinitions() {
           files: { type: "array", items: { type: "string" } },
           output_schema: { type: "object" },
           timeout_ms: { type: "integer" },
+          wait_timeout_ms: { type: "integer", default: 120000 },
           include_events: { type: "boolean", default: false },
           include_turns: { type: "boolean", default: false },
         },
@@ -227,7 +242,12 @@ export function buildToolDefinitions() {
           },
           timeout_ms: {
             type: "integer",
-            default: 300000,
+            default: 120000,
+          },
+          compact: {
+            type: "boolean",
+            default: false,
+            description: "Return compact summaries without full output_text (use get_agent for full text).",
           },
           include_events: { type: "boolean", default: false },
         },
@@ -253,19 +273,20 @@ export function buildToolDefinitions() {
     {
       name: "manage_agents",
       description:
-        "List stored/running agents, cancel a running agent, clean up a git worktree, remove an entry, or prune finished entries.",
+        "List stored/running agents, cancel one or all running/queued agents, clean up a git worktree, remove an entry, or prune finished entries.",
       inputSchema: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["list", "cancel", "cleanup_worktree", "remove", "prune"],
+            enum: ["list", "cancel", "cancel_all", "cleanup_worktree", "remove", "prune"],
           },
           agent_id: { type: "string" },
           status: { type: "string" },
           backend: { type: "string", enum: backendEnum },
           tag: { type: "string" },
           limit: { type: "integer", default: 30 },
+          compact: { type: "boolean", default: true },
           delete_branch: { type: "boolean", default: false },
           reason: { type: "string" },
         },
@@ -295,11 +316,17 @@ export function buildToolDefinitions() {
           },
           cwd: { type: "string" },
           permission_mode: { type: "string", enum: permEnum },
+          context_window: {
+            oneOf: [{ type: "integer" }, { type: "string" }],
+            description: "Optional default context_window for targets/tasks (e.g. 500000 or '500k').",
+          },
           worktree: { type: "boolean" },
           concurrency: { type: "integer", default: 4 },
           wait: { type: "boolean", default: true },
+          compact: { type: "boolean", default: false },
           fail_fast: { type: "boolean", default: false },
           timeout_ms: { type: "integer" },
+          wait_timeout_ms: { type: "integer", default: 120000 },
         },
       },
     },
@@ -315,6 +342,10 @@ export function buildToolDefinitions() {
             enum: ["pipeline", "review_loop", "debate"],
           },
           cwd: { type: "string" },
+          context_window: {
+            oneOf: [{ type: "integer" }, { type: "string" }],
+            description: "Optional default context_window for participating stages/agents.",
+          },
           timeout_ms: { type: "integer" },
           // pipeline
           input: { type: "string", description: "Initial input ({{input}} / {{prev}}) for pipeline mode." },
@@ -367,17 +398,22 @@ export function buildToolDefinitions() {
           backend: { type: "string", enum: backendEnum, default: "codex" },
           model: { type: "string" },
           reasoning_effort: { type: "string" },
+          context_window: {
+            oneOf: [{ type: "integer" }, { type: "string" }],
+            description: "Optional context window size (e.g. 500000 or '500k').",
+          },
           focus: { type: "string" },
           native_review: { type: "boolean", default: true },
           include_diff_preview: { type: "boolean", default: true },
           max_diff_chars: { type: "integer", default: 16000 },
           reviewers: {
             type: "array",
-            description: "Optional panel of reviewers [{ backend, model, role, focus, reasoning_effort }] to run in parallel.",
+            description: "Optional panel of reviewers [{ backend, model, role, focus, reasoning_effort, context_window }] to run in parallel.",
             items: { type: "object" },
           },
           concurrency: { type: "integer", default: 4 },
           timeout_ms: { type: "integer" },
+          wait_timeout_ms: { type: "integer", default: 120000 },
         },
       },
     },
@@ -392,6 +428,7 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         return {
           backends,
           running_agents: store.runningCount,
+          queued_agents: store.queuedCount,
           stored_agents: store.totalCount,
         };
       }
@@ -421,23 +458,21 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
       case "wait_agents": {
         const res = await store.waitForMany(args.agent_ids || [], {
           mode: args.mode || "all",
-          timeout_ms: args.timeout_ms ?? config.defaultTimeoutMs ?? 300000,
+          timeout_ms: args.timeout_ms ?? config.defaultWaitTimeoutMs ?? 120000,
         });
+        const compact = Boolean(args.compact);
         return {
           timed_out: res.timed_out,
           completed: res.completed.map((r) =>
             store.summarize(r, {
               maxOutputChars: config.maxResponseChars,
               includeEvents: Boolean(args.include_events),
+              compact,
             })
           ),
-          pending: res.pending.map((r) => ({
-            agent_id: r.agent_id,
-            name: r.name,
-            backend: r.backend,
-            model: r.model,
-            status: r.status,
-          })),
+          pending: res.pending.map((r) =>
+            store.summarize(r, { compact: true })
+          ),
         };
       }
 
@@ -468,15 +503,23 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
             tag: args.tag,
             limit: args.limit ?? 30,
           });
+          const compact = args.compact !== false;
           return {
             total: items.length,
             agents: items.map((r) =>
-              store.summarize(r, { maxOutputChars: 1500, includeEvents: false })
+              store.summarize(r, {
+                maxOutputChars: 1500,
+                includeEvents: false,
+                compact,
+              })
             ),
           };
         }
         if (action === "cancel") {
           return runner.cancelAgent(args.agent_id, args.reason);
+        }
+        if (action === "cancel_all") {
+          return runner.cancelAll(args.reason);
         }
         if (action === "cleanup_worktree") {
           return runner.cleanupWorktreeForAgent(args.agent_id, {
@@ -486,8 +529,8 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         if (action === "remove") {
           const rec = store.get(args.agent_id);
           if (!rec) throw new Error(`Agent not found: ${args.agent_id}`);
-          if (rec.status === "running") {
-            throw new Error(`Cannot remove running agent ${args.agent_id}; cancel it first.`);
+          if (rec.status === "running" || rec.status === "queued") {
+            throw new Error(`Cannot remove active agent ${args.agent_id}; cancel it first.`);
           }
           if (rec.worktree?.path) {
             await runner.cleanupWorktreeForAgent(args.agent_id, {

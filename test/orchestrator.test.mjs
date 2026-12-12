@@ -6,6 +6,7 @@ import test from "node:test";
 import { createTempFile } from "../src/backends/base.mjs";
 import { createRegistry } from "../src/backends/registry.mjs";
 import { createBridgeContext } from "../src/index.mjs";
+import { createToolDispatcher } from "../src/mcp/tools.mjs";
 import { execFileQuick } from "../src/utils/exec.mjs";
 
 function createMockBackend(id, scriptPath, sessionStoreDir) {
@@ -313,6 +314,124 @@ test("end-to-end subagent lifecycle, fanout, collaborate (pipeline/review_loop/d
     });
     assert.equal(cr.reviews.length, 2);
     assert.match(cr.diff_stat, /index\.js/);
+
+    // 8. wait_timeout_ms early return (still_running) + later collection
+    const earlyRun = await ctx.runner.runAgent({
+      backend: "grok",
+      cwd: repoDir,
+      prompt: "SLEEP_SLOW early return test",
+      wait_timeout_ms: 80,
+    });
+    assert.equal(earlyRun.status, "running");
+    assert.equal(earlyRun.still_running, true);
+    assert.ok(typeof earlyRun.elapsed_ms === "number");
+    const collected = await ctx.store.waitForOne(earlyRun.agent_id, 5000);
+    assert.equal(collected.status, "completed");
+    assert.equal(collected.output_text, "slow-done");
+
+    // 9. fanout_agents async queued concurrency (concurrency: 1) + cancel_all
+    const queuedBatch = await ctx.orchestrator.fanoutAgents({
+      wait: false,
+      concurrency: 1,
+      cwd: repoDir,
+      tasks: [
+        { backend: "grok", name: "q1", prompt: "SLEEP_SLOW first" },
+        { backend: "codex", name: "q2", prompt: "SLEEP_SLOW second" },
+        { backend: "opencode", name: "q3", prompt: "SLEEP_SLOW third" },
+      ],
+    });
+    assert.equal(queuedBatch.mode, "async");
+    assert.equal(queuedBatch.launched_count, 3);
+    assert.equal(ctx.store.get(queuedBatch.agent_ids[1]).status, "queued");
+    assert.equal(ctx.store.get(queuedBatch.agent_ids[2]).status, "queued");
+
+    const dispatch = createToolDispatcher(ctx);
+    const compactList = await dispatch("manage_agents", { action: "list", limit: 20 });
+    assert.ok(compactList.agents.length > 0);
+    assert.equal("output_preview" in compactList.agents[0], true);
+    assert.equal("output_text" in compactList.agents[0], false);
+
+    const cancelAllRes = await dispatch("manage_agents", {
+      action: "cancel_all",
+      reason: "stop queued batch",
+    });
+    assert.equal(cancelAllRes.cancelled_count >= 2, true);
+    await ctx.store.waitForMany(queuedBatch.agent_ids, { mode: "all", timeout_ms: 5000 });
+
+    // 10. fanout_agents partial_timeout keeps fast result and reports pending_agent_ids
+    const partialRes = await ctx.orchestrator.fanoutAgents({
+      wait: true,
+      wait_timeout_ms: 120,
+      concurrency: 2,
+      cwd: repoDir,
+      tasks: [
+        { backend: "codex", name: "fast", prompt: "Fast task" },
+        { backend: "grok", name: "slow", prompt: "SLEEP_SLOW slow task" },
+      ],
+    });
+    assert.equal(partialRes.partial_timeout, true);
+    assert.equal(partialRes.completed_count, 1);
+    assert.equal(partialRes.pending_count, 1);
+    assert.equal(partialRes.pending_agent_ids.length, 1);
+    await ctx.store.waitForMany(partialRes.pending_agent_ids, { mode: "all", timeout_ms: 5000 });
+
+    // 11. spawnBatch rolls back cleanly if a later task fails validation
+    const countBefore = ctx.store.totalCount;
+    await assert.rejects(
+      () =>
+        ctx.orchestrator.fanoutAgents({
+          wait: false,
+          cwd: repoDir,
+          tasks: [
+            { backend: "codex", name: "valid-1", worktree: true, prompt: "ok" },
+            { backend: "nonexistent-cli", name: "bad-2", prompt: "fail" },
+          ],
+        }),
+      /Unknown backend/
+    );
+    assert.equal(ctx.store.totalCount, countBefore);
+
+    // 12. Pre-spawn cancellation during async buildInvocation cancels cleanly before spawn()
+    let slowBuildSpawned = false;
+    const slowBuildBackend = {
+      ...createMockBackend("slowbuild", scriptPath, sessionStateDir),
+      id: "slowbuild",
+      async buildInvocation(req) {
+        await new Promise((r) => setTimeout(r, 80));
+        slowBuildSpawned = true;
+        return {
+          bin: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          stdinText: null,
+          cwd: req.cwd,
+          env: process.env,
+          cleanupPaths: [],
+          outputFilePath: null,
+          parserMode: "jsonl",
+        };
+      },
+    };
+    const reg2 = createRegistry([slowBuildBackend]);
+    const ctx2 = createBridgeContext({
+      cwd: repoDir,
+      registry: reg2,
+      storePath: path.join(tmpDir, "agents2.json"),
+    });
+    const slowSpawn = await ctx2.runner.spawnAgent({
+      backend: "slowbuild",
+      cwd: repoDir,
+      prompt: "Cancel before spawn",
+    });
+    const preCancel = ctx2.runner.cancelAgent(slowSpawn.agent_id, "cancelled pre-spawn");
+    assert.equal(preCancel.cancelled, true);
+    const doneSlow = await ctx2.store.waitForOne(slowSpawn.agent_id, 5000);
+    assert.equal(doneSlow.status, "cancelled");
+    assert.equal(doneSlow.child_pid, null);
+    assert.ok(fs.existsSync(path.join(tmpDir, "live.json")));
+    // Even if buildInvocation finished after cancellation, it must never have spawned a child
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(slowBuildSpawned, true);
+    assert.equal(ctx2.store.get(slowSpawn.agent_id).child_pid, null);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

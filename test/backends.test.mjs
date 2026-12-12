@@ -5,9 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import { cleanupPaths } from "../src/backends/base.mjs";
 import { codexBackend } from "../src/backends/codex.mjs";
-import { grokBackend } from "../src/backends/grok.mjs";
+import { grokBackend, upsertModelContextWindowToml } from "../src/backends/grok.mjs";
 import { opencodeBackend } from "../src/backends/opencode.mjs";
 import { createRegistry } from "../src/backends/registry.mjs";
+import { parseContextWindow, parseTomlSections } from "../src/utils/text.mjs";
 
 function makeFakeBin(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-fakebin-"));
@@ -25,6 +26,51 @@ test("registry normalizes backend aliases and throws on unknown", () => {
   assert.throws(() => reg.getBackend("unknown-cli"), /Unknown backend/);
 });
 
+test("parseContextWindow and parseTomlSections handle shorthands and sections", () => {
+  assert.equal(parseContextWindow(500000), 500000);
+  assert.equal(parseContextWindow("500k"), 500000);
+  assert.equal(parseContextWindow("256K"), 256000);
+  assert.equal(parseContextWindow("1m"), 1000000);
+  assert.equal(parseContextWindow("1.05m"), 1050000);
+  assert.equal(parseContextWindow("500,000"), 500000);
+  assert.equal(parseContextWindow(null), null);
+  assert.throws(() => parseContextWindow("abc"), /Invalid context_window/);
+
+  const parsed = parseTomlSections(`
+[ui]
+theme = "groknight"
+
+[models]
+default = "grok-4.7"
+default_reasoning_effort = "xhigh"
+`);
+  assert.equal(parsed.models.default, "grok-4.7");
+  assert.equal(parsed.models.default_reasoning_effort, "xhigh");
+
+  const updated = upsertModelContextWindowToml(
+    '[models]\ndefault = "grok-4.7"\n',
+    "grok-4.7",
+    500000
+  );
+  assert.match(updated, /\[model\."grok-4\.7"\]\ncontext_window = 500000/);
+
+  const replaced = upsertModelContextWindowToml(
+    '[model."grok-4.7"]\ncontext_window = 256000\ntemperature = 0.5\n',
+    "grok-4.7",
+    500000
+  );
+  assert.match(replaced, /context_window = 500000/);
+  assert.equal((replaced.match(/\[model\."grok-4\.7"\]/g) || []).length, 1);
+
+  const commented = upsertModelContextWindowToml(
+    '[model."grok-4.7"] # pinned\ntemperature = 0.4\n[other]\nx = 1\n',
+    "grok-4.7",
+    500000
+  );
+  assert.match(commented, /\[model\."grok-4\.7"\] # pinned\ntemperature = 0\.4\ncontext_window = 500000\n\[other\]/);
+  assert.equal((commented.match(/\[model\."grok-4\.7"\]/g) || []).length, 1);
+});
+
 test("codex buildInvocation handles new, resume, fork, and native review properly", async () => {
   const fake = makeFakeBin("codex");
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ac-cwd-"));
@@ -38,6 +84,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
         prompt: "Inspect repo",
         model: "gpt-6.2-sol",
         reasoning_effort: "high",
+        context_window: "500k",
         role: "Auditor",
         permission_mode: "read_only",
         files: ["/tmp/img.png", "/tmp/notes.md"],
@@ -55,6 +102,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.ok(invNew.args.includes("-m"));
     assert.ok(invNew.args.includes("gpt-6.2-sol"));
     assert.ok(invNew.args.includes('model_reasoning_effort="high"'));
+    assert.ok(invNew.args.includes("model_context_window=500000"));
     assert.ok(invNew.args.includes("-i"));
     assert.ok(invNew.args.includes("/tmp/img.png"));
     assert.ok(invNew.args.includes("--output-schema"));
@@ -71,6 +119,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
         session_id: "thread-123",
         permission_mode: "workspace_write",
         model: "gpt-6-sol",
+        context_window: 500000,
       },
       { config, isGitRepo: true }
     );
@@ -80,6 +129,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.equal(invResume.args.includes("-s"), false);
     assert.equal(invResume.args.includes("--skip-git-repo-check"), false);
     assert.ok(invResume.args.includes('sandbox_mode="workspace-write"'));
+    assert.ok(invResume.args.includes("model_context_window=500000"));
     assert.deepEqual(invResume.args.slice(-2), ["thread-123", "-"]);
     cleanupPaths(invResume.cleanupPaths);
 
@@ -110,6 +160,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
         base_branch: "main",
         model: "gpt-6.2-sol",
         reasoning_effort: "xhigh",
+        context_window: "500k",
         prompt: "Check security",
       },
       { config, isGitRepo: true }
@@ -119,6 +170,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.equal(invReview.args.includes("-C"), false);
     assert.equal(invReview.args.includes("--json"), false);
     assert.ok(invReview.args.includes('model="gpt-6.2-sol"'));
+    assert.ok(invReview.args.includes("model_context_window=500000"));
     assert.ok(invReview.args.includes("--base"));
     assert.ok(invReview.args.includes("main"));
     assert.equal(invReview.parserMode, "plain");
@@ -195,6 +247,16 @@ test("opencode buildInvocation & parser handle models, agents, sessions, and JSO
     assert.equal(parsed.reasoning, "Thinking...");
     assert.equal(parsed.usage.cost, 0.001);
     assert.equal(parsed.events.length, 1);
+
+    const multiParser = opencodeBackend.createOutputParser();
+    multiParser.feedLine(
+      JSON.stringify({ type: "text", sessionID: "ses_m", part: { text: "Inspecting package.json." } })
+    );
+    multiParser.feedLine(
+      JSON.stringify({ type: "text", sessionID: "ses_m", part: { text: "Project name is agent-connect." } })
+    );
+    const multiParsed = multiParser.finalize({ exitCode: 0 });
+    assert.equal(multiParsed.text, "Inspecting package.json.\n\nProject name is agent-connect.");
   } finally {
     cleanupPaths([fake.dir, cwd]);
   }
@@ -268,6 +330,41 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     });
     assert.equal(errParsed.text, "");
     assert.equal(errParsed.error, "API error 402");
+
+    // 2. Grok context_window overlay safety test
+    const fakeGrokHome = fs.mkdtempSync(path.join(os.tmpdir(), "ac-grokhome-src-"));
+    fs.writeFileSync(path.join(fakeGrokHome, "auth.json"), '{"token":"secret"}\n', "utf8");
+    fs.writeFileSync(
+      path.join(fakeGrokHome, "config.toml"),
+      '[models]\ndefault = "grok-4.7"\ndefault_reasoning_effort = "xhigh"\n',
+      "utf8"
+    );
+    const invOverlay = await grokBackend.buildInvocation(
+      {
+        cwd,
+        prompt: "Check overlay",
+        model: "grok-4.7",
+        reasoning_effort: "xhigh",
+        context_window: "500k",
+        env: { GROK_HOME: fakeGrokHome },
+      },
+      { config }
+    );
+    const overlayHome = invOverlay.env.GROK_HOME;
+    assert.notEqual(overlayHome, fakeGrokHome);
+    assert.equal(fs.lstatSync(path.join(overlayHome, "auth.json")).isSymbolicLink(), true);
+    const overlayToml = fs.readFileSync(path.join(overlayHome, "config.toml"), "utf8");
+    assert.match(overlayToml, /\[model\."grok-4\.7"\]\ncontext_window = 500000/);
+
+    cleanupPaths(invOverlay.cleanupPaths);
+    assert.equal(fs.existsSync(overlayHome), false);
+    // Original files in real GROK_HOME must stay completely untouched!
+    assert.equal(fs.existsSync(path.join(fakeGrokHome, "auth.json")), true);
+    assert.equal(
+      fs.readFileSync(path.join(fakeGrokHome, "config.toml"), "utf8"),
+      '[models]\ndefault = "grok-4.7"\ndefault_reasoning_effort = "xhigh"\n'
+    );
+    cleanupPaths([fakeGrokHome]);
   } finally {
     cleanupPaths([fake.dir, cwd]);
   }

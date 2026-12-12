@@ -5,6 +5,8 @@ import { randomId } from "../backends/base.mjs";
 import { getAgentConnectHome } from "../utils/paths.mjs";
 import { truncateText } from "../utils/text.mjs";
 
+const isTerminalStatus = (status) => status !== "running" && status !== "queued";
+
 export function createAgentStore({
   storePath = path.join(getAgentConnectHome(), "agents.json"),
   maxStoredAgents = 200,
@@ -15,6 +17,106 @@ export function createAgentStore({
 
   const agents = new Map();
   const runtimeControls = new Map(); // agent_id -> { cancelFn, parser, child }
+  const livePath = path.join(path.dirname(storePath), "live.json");
+  let lastLiveWriteMs = 0;
+  let liveWriteTimer = null;
+
+  function buildLiveEntry(rec) {
+    const lastEvent =
+      Array.isArray(rec.events) && rec.events.length > 0
+        ? rec.events[rec.events.length - 1]
+        : null;
+    return {
+      agent_id: rec.agent_id,
+      name: rec.name,
+      role: rec.role,
+      backend: rec.backend,
+      model: rec.model,
+      reasoning_effort: rec.reasoning_effort,
+      context_window: rec.context_window ?? null,
+      permission_mode: rec.permission_mode,
+      status: rec.status,
+      host_pid: rec.host_pid ?? process.pid,
+      child_pid: rec.child_pid ?? null,
+      started_at: rec.started_at,
+      created_at: rec.created_at,
+      finished_at: rec.finished_at,
+      duration_ms: rec.duration_ms,
+      session_id: rec.session_id,
+      turn_count: Array.isArray(rec.turns) ? rec.turns.length : 0,
+      worktree_branch: rec.worktree?.branch || null,
+      last_event: lastEvent,
+      output_preview: rec.output_text ? truncateText(rec.output_text, 160) : "",
+      error_preview: rec.error ? truncateText(rec.error, 160) : null,
+    };
+  }
+
+  function writeLiveSnapshotNow() {
+    try {
+      const dir = path.dirname(livePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const now = Date.now();
+      const recentWindowMs = 600_000; // keep finished items for 10 minutes
+      const active = [];
+      const recentFinished = [];
+
+      for (const rec of agents.values()) {
+        if (!isTerminalStatus(rec.status)) {
+          active.push(rec);
+        } else {
+          const finishedTs = Date.parse(rec.finished_at || rec.created_at || 0);
+          if (Number.isFinite(finishedTs) && now - finishedTs <= recentWindowMs) {
+            recentFinished.push(rec);
+          }
+        }
+      }
+
+      active.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      recentFinished.sort((a, b) =>
+        String(b.finished_at || b.created_at).localeCompare(String(a.finished_at || a.created_at))
+      );
+
+      const snapshotAgents = [...active, ...recentFinished.slice(0, 6)].map(buildLiveEntry);
+      const payload = {
+        version: 1,
+        updated_at: new Date().toISOString(),
+        agents: snapshotAgents,
+      };
+      const tmpPath = `${livePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
+      fs.renameSync(tmpPath, livePath);
+      lastLiveWriteMs = Date.now();
+    } catch {
+      // Best-effort live snapshot
+    }
+  }
+
+  function persistLiveSnapshot({ immediate = false } = {}) {
+    if (immediate) {
+      if (liveWriteTimer) {
+        clearTimeout(liveWriteTimer);
+        liveWriteTimer = null;
+      }
+      writeLiveSnapshotNow();
+      return;
+    }
+    const elapsed = Date.now() - lastLiveWriteMs;
+    if (elapsed >= 250) {
+      if (liveWriteTimer) {
+        clearTimeout(liveWriteTimer);
+        liveWriteTimer = null;
+      }
+      writeLiveSnapshotNow();
+      return;
+    }
+    if (!liveWriteTimer) {
+      liveWriteTimer = setTimeout(() => {
+        liveWriteTimer = null;
+        writeLiveSnapshotNow();
+      }, 250 - elapsed);
+      liveWriteTimer.unref();
+    }
+  }
 
   function loadFromDisk() {
     try {
@@ -23,9 +125,9 @@ export function createAgentStore({
       const list = Array.isArray(raw?.agents) ? raw.agents : [];
       for (const item of list) {
         if (!item || !item.agent_id) continue;
-        if (item.status === "running") {
+        if (!isTerminalStatus(item.status)) {
           item.status = "interrupted";
-          item.error = item.error || "Previous bridge process exited while agent was running";
+          item.error = item.error || "Previous bridge process exited while agent was active";
           item.finished_at = item.finished_at || new Date().toISOString();
         }
         agents.set(item.agent_id, item);
@@ -47,7 +149,7 @@ export function createAgentStore({
         );
         for (const item of sorted) {
           if (agents.size <= maxStoredAgents) break;
-          if (item.status !== "running") {
+          if (isTerminalStatus(item.status)) {
             agents.delete(item.agent_id);
           }
         }
@@ -67,10 +169,12 @@ export function createAgentStore({
   }
 
   loadFromDisk();
+  persistLiveSnapshot({ immediate: true });
 
   function createRecord(fields = {}) {
     const now = new Date().toISOString();
     const agentId = fields.agent_id || randomId("ag");
+    const status = fields.status || "running";
     const record = {
       agent_id: agentId,
       name: fields.name || agentId,
@@ -79,14 +183,17 @@ export function createAgentStore({
       backend: fields.backend,
       model: fields.model || null,
       reasoning_effort: fields.reasoning_effort || null,
+      context_window: fields.context_window ?? null,
       agent_profile: fields.agent_profile || null,
       permission_mode: fields.permission_mode || "workspace_write",
       cwd: fields.cwd,
       worktree: fields.worktree || null,
       session_id: fields.session_id || null,
-      status: fields.status || "running",
+      host_pid: fields.host_pid ?? process.pid,
+      child_pid: fields.child_pid ?? null,
+      status,
       created_at: now,
-      started_at: now,
+      started_at: status === "queued" ? null : now,
       finished_at: null,
       duration_ms: null,
       exit_code: null,
@@ -101,6 +208,7 @@ export function createAgentStore({
     };
     agents.set(agentId, record);
     persistToDisk();
+    persistLiveSnapshot({ immediate: true });
     emitter.emit("change", record);
     return record;
   }
@@ -116,10 +224,13 @@ export function createAgentStore({
     if (Array.isArray(rec.events) && rec.events.length > maxEventBuffer) {
       rec.events = rec.events.slice(rec.events.length - maxEventBuffer);
     }
-    if (patch.status && patch.status !== "running") {
+    if (patch.status && isTerminalStatus(patch.status)) {
       runtimeControls.delete(agentId);
       persistToDisk();
+      persistLiveSnapshot({ immediate: true });
       emitter.emit(`done:${agentId}`, rec);
+    } else if (patch.status || patch.child_pid !== undefined) {
+      persistLiveSnapshot({ immediate: true });
     }
     emitter.emit("change", rec);
     return rec;
@@ -134,8 +245,13 @@ export function createAgentStore({
     }
   }
 
+  function notifyLiveUpdate({ immediate = false } = {}) {
+    persistLiveSnapshot({ immediate });
+  }
+
   function saveNow() {
     persistToDisk();
+    persistLiveSnapshot({ immediate: true });
   }
 
   function setControl(agentId, control) {
@@ -172,6 +288,7 @@ export function createAgentStore({
     runtimeControls.delete(agentId);
     agents.delete(agentId);
     persistToDisk();
+    persistLiveSnapshot({ immediate: true });
     return true;
   }
 
@@ -179,7 +296,7 @@ export function createAgentStore({
     const now = Date.now();
     let removed = 0;
     for (const [id, rec] of agents.entries()) {
-      if (rec.status === "running") continue;
+      if (!isTerminalStatus(rec.status)) continue;
       if (statuses && !statuses.includes(rec.status)) continue;
       if (maxAgeMs > 0) {
         const ts = Date.parse(rec.finished_at || rec.created_at || 0);
@@ -188,7 +305,10 @@ export function createAgentStore({
       agents.delete(id);
       removed += 1;
     }
-    if (removed > 0) persistToDisk();
+    if (removed > 0) {
+      persistToDisk();
+      persistLiveSnapshot({ immediate: true });
+    }
     return removed;
   }
 
@@ -197,7 +317,7 @@ export function createAgentStore({
     if (!current) {
       return Promise.reject(new Error(`Unknown agent_id: ${agentId}`));
     }
-    if (current.status !== "running") {
+    if (isTerminalStatus(current.status)) {
       return Promise.resolve(current);
     }
 
@@ -227,7 +347,7 @@ export function createAgentStore({
     const start = Date.now();
     const isFinished = (id) => {
       const a = agents.get(id);
-      return !a || a.status !== "running";
+      return !a || isTerminalStatus(a.status);
     };
 
     if (mode === "any") {
@@ -252,7 +372,7 @@ export function createAgentStore({
     for (const id of agentIds) {
       const rec = agents.get(id);
       if (!rec) continue;
-      if (rec.status === "running") pending.push(rec);
+      if (!isTerminalStatus(rec.status)) pending.push(rec);
       else completed.push(rec);
     }
 
@@ -263,8 +383,43 @@ export function createAgentStore({
     };
   }
 
-  function summarize(rec, { maxOutputChars = 40000, includeEvents = false, includeTurns = false } = {}) {
+  function summarize(
+    rec,
+    { maxOutputChars = 40000, includeEvents = false, includeTurns = false, compact = false } = {}
+  ) {
     if (!rec) return null;
+    const isActive = !isTerminalStatus(rec.status);
+    const refTs = Date.parse(rec.started_at || rec.created_at || 0);
+    const elapsedMs = isActive && Number.isFinite(refTs) ? Math.max(0, Date.now() - refTs) : rec.duration_ms;
+    const lastEvent =
+      Array.isArray(rec.events) && rec.events.length > 0
+        ? rec.events[rec.events.length - 1]
+        : null;
+
+    if (compact) {
+      return {
+        agent_id: rec.agent_id,
+        name: rec.name,
+        role: rec.role,
+        backend: rec.backend,
+        model: rec.model,
+        reasoning_effort: rec.reasoning_effort,
+        context_window: rec.context_window ?? null,
+        permission_mode: rec.permission_mode,
+        status: rec.status,
+        session_id: rec.session_id,
+        duration_ms: rec.duration_ms,
+        elapsed_ms: elapsedMs,
+        turn_count: Array.isArray(rec.turns) ? rec.turns.length : 0,
+        worktree: rec.worktree
+          ? { path: rec.worktree.path, branch: rec.worktree.branch }
+          : null,
+        last_event: lastEvent,
+        output_preview: rec.output_text ? truncateText(rec.output_text, 200) : "",
+        error_preview: rec.error ? truncateText(rec.error, 200) : null,
+      };
+    }
+
     const out = {
       agent_id: rec.agent_id,
       name: rec.name,
@@ -273,6 +428,7 @@ export function createAgentStore({
       backend: rec.backend,
       model: rec.model,
       reasoning_effort: rec.reasoning_effort,
+      context_window: rec.context_window ?? null,
       agent_profile: rec.agent_profile,
       permission_mode: rec.permission_mode,
       cwd: rec.cwd,
@@ -283,7 +439,9 @@ export function createAgentStore({
       started_at: rec.started_at,
       finished_at: rec.finished_at,
       duration_ms: rec.duration_ms,
+      elapsed_ms: elapsedMs,
       exit_code: rec.exit_code,
+      last_event: lastEvent,
       output_text: truncateText(rec.output_text || "", maxOutputChars),
       reasoning_summary: rec.reasoning_summary
         ? truncateText(rec.reasoning_summary, 4000)
@@ -308,6 +466,7 @@ export function createAgentStore({
     get,
     update,
     appendEvent,
+    notifyLiveUpdate,
     saveNow,
     setControl,
     getControl,
@@ -321,6 +480,13 @@ export function createAgentStore({
       let n = 0;
       for (const a of agents.values()) {
         if (a.status === "running") n += 1;
+      }
+      return n;
+    },
+    get queuedCount() {
+      let n = 0;
+      for (const a of agents.values()) {
+        if (a.status === "queued") n += 1;
       }
       return n;
     },

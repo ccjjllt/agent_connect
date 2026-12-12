@@ -3,7 +3,7 @@ import fs from "node:fs";
 import readline from "node:readline";
 import { cleanupPaths, normalizePermissionMode } from "../backends/base.mjs";
 import { resolveCwd } from "../utils/paths.mjs";
-import { appendRollingTail, truncateText } from "../utils/text.mjs";
+import { appendRollingTail, parseContextWindow, truncateText } from "../utils/text.mjs";
 import { createWorktree, getWorktreeDiff, removeWorktree } from "./worktree.mjs";
 
 export function createRunner({ registry, store, config }) {
@@ -28,6 +28,16 @@ export function createRunner({ registry, store, config }) {
       }
       activeProcesses.delete(agentId);
     }
+    for (const rec of store.list({ status: "queued", limit: 0 })) {
+      const ctrl = store.getControl(rec.agent_id);
+      if (ctrl) {
+        try {
+          ctrl.cancel("Bridge process shutting down");
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   async function executeTurn(record, req, { isResume = false } = {}) {
@@ -35,7 +45,16 @@ export function createRunner({ registry, store, config }) {
     const timeoutMs =
       req.timeout_ms !== undefined && req.timeout_ms !== null
         ? Number(req.timeout_ms)
-        : config.defaultTimeoutMs || 300000;
+        : config.defaultTimeoutMs || 600000;
+
+    let cancelledBeforeSpawn = false;
+    let preSpawnCancelReason = null;
+    const preSpawnCancel = (reason = "Cancelled by caller") => {
+      cancelledBeforeSpawn = true;
+      preSpawnCancelReason = reason;
+    };
+    activeProcesses.set(record.agent_id, { child: null, cancel: preSpawnCancel });
+    store.setControl(record.agent_id, { cancel: preSpawnCancel, child: null });
 
     let inv;
     try {
@@ -45,6 +64,7 @@ export function createRunner({ registry, store, config }) {
           cwd: record.worktree?.path || record.cwd,
           model: req.model || record.model,
           reasoning_effort: req.reasoning_effort || record.reasoning_effort,
+          context_window: req.context_window ?? record.context_window,
           agent_profile: req.agent_profile || record.agent_profile,
           permission_mode: normalizePermissionMode(
             req.permission_mode || record.permission_mode,
@@ -55,12 +75,25 @@ export function createRunner({ registry, store, config }) {
         { config }
       );
     } catch (err) {
+      activeProcesses.delete(record.agent_id);
       const finishedAt = new Date().toISOString();
       store.update(record.agent_id, {
         status: "failed",
         finished_at: finishedAt,
-        duration_ms: Date.now() - Date.parse(record.started_at),
+        duration_ms: Date.now() - Date.parse(record.started_at || record.created_at),
         error: err.message,
+      });
+      return store.get(record.agent_id);
+    }
+
+    if (cancelledBeforeSpawn) {
+      cleanupPaths(inv.cleanupPaths);
+      activeProcesses.delete(record.agent_id);
+      store.update(record.agent_id, {
+        status: "cancelled",
+        finished_at: new Date().toISOString(),
+        duration_ms: Date.now() - Date.parse(record.started_at || record.created_at),
+        error: preSpawnCancelReason || "Cancelled by caller",
       });
       return store.get(record.agent_id);
     }
@@ -86,6 +119,7 @@ export function createRunner({ registry, store, config }) {
         });
       } catch (err) {
         cleanupPaths(inv.cleanupPaths);
+        activeProcesses.delete(record.agent_id);
         store.update(record.agent_id, {
           status: "failed",
           finished_at: new Date().toISOString(),
@@ -116,6 +150,7 @@ export function createRunner({ registry, store, config }) {
 
       activeProcesses.set(record.agent_id, { child, cancel });
       store.setControl(record.agent_id, { cancel, child });
+      store.update(record.agent_id, { host_pid: process.pid, child_pid: child.pid });
 
       if (timeoutMs > 0) {
         timeoutTimer = setTimeout(() => {
@@ -136,19 +171,36 @@ export function createRunner({ registry, store, config }) {
           stdoutFull = stdoutFull.slice(stdoutFull.length - 512_000);
         }
         parser.feedLine(line);
+        let liveChanged = false;
         const liveSession = parser.getLiveSessionId?.();
         if (liveSession && liveSession !== record.session_id) {
           record.session_id = liveSession;
+          liveChanged = true;
         }
         const liveEvents = parser.getLiveEvents?.();
         if (Array.isArray(liveEvents)) {
           record.events = liveEvents.slice(-1 * (config.maxEventBuffer || 200));
+          liveChanged = true;
+        }
+        const liveText = parser.getLiveText?.();
+        if (typeof liveText === "string" && liveText) {
+          record.output_text = truncateText(liveText, config.maxResponseChars || 40000);
+          liveChanged = true;
+        }
+        const liveReasoning = parser.getLiveReasoning?.();
+        if (typeof liveReasoning === "string" && liveReasoning) {
+          record.reasoning_summary = truncateText(liveReasoning, 4000);
+          liveChanged = true;
+        }
+        if (liveChanged) {
+          store.notifyLiveUpdate({ immediate: false });
         }
       });
 
       child.stderr.on("data", (chunk) => {
         stderrTail = appendRollingTail(stderrTail, chunk.toString("utf8"), 65536);
         record.stderr_tail = stderrTail;
+        store.notifyLiveUpdate({ immediate: false });
       });
 
       const finalizeProcess = async (code, spawnErr = null) => {
@@ -227,6 +279,7 @@ export function createRunner({ registry, store, config }) {
           finished_at: finishedAt,
           duration_ms: durationMs,
           exit_code: code,
+          child_pid: null,
           output_text: parsed.text || "",
           reasoning_summary: parsed.reasoning || "",
           usage: parsed.usage || record.usage,
@@ -255,12 +308,13 @@ export function createRunner({ registry, store, config }) {
     });
   }
 
-  async function prepareAgentRecord(req) {
+  async function prepareAgentRecord(req, { status = "running" } = {}) {
     const backendId = registry.normalizeId(req.backend);
     // Validate backend exists early
     registry.getBackend(backendId);
 
     const resolvedCwd = resolveCwd(req.cwd);
+    const contextWindow = parseContextWindow(req.context_window);
     const perm = normalizePermissionMode(
       req.permission_mode,
       config.defaultPermissionMode || "workspace_write"
@@ -278,32 +332,17 @@ export function createRunner({ registry, store, config }) {
       backend: backendId,
       model: req.model || config?.backends?.[backendId]?.defaultModel || null,
       reasoning_effort: req.reasoning_effort || null,
+      context_window: contextWindow,
       agent_profile: req.agent_profile || null,
       permission_mode: perm,
       cwd: resolvedCwd,
       worktree,
       session_id: req.named_session_id || null,
-      status: "running",
+      status,
     });
   }
 
-  async function runAgent(req) {
-    const record = await prepareAgentRecord(req);
-    const completed = await executeTurn(record, req, { isResume: false });
-    return store.summarize(completed, {
-      maxOutputChars: req.max_output_chars || config.maxResponseChars,
-      includeEvents: Boolean(req.include_events),
-      includeTurns: Boolean(req.include_turns),
-    });
-  }
-
-  async function spawnAgent(req) {
-    const record = await prepareAgentRecord(req);
-    // Launch execution asynchronously without awaiting completion
-    const executionPromise = executeTurn(record, req, { isResume: false });
-    executionPromise.catch(() => {
-      // Errors are persisted inside the store record
-    });
+  function makeHandle(record) {
     return {
       agent_id: record.agent_id,
       name: record.name,
@@ -311,12 +350,136 @@ export function createRunner({ registry, store, config }) {
       backend: record.backend,
       model: record.model,
       reasoning_effort: record.reasoning_effort,
+      context_window: record.context_window ?? null,
       permission_mode: record.permission_mode,
       cwd: record.cwd,
       worktree: record.worktree,
       status: record.status,
       created_at: record.created_at,
     };
+  }
+
+  function formatWaitResult(rec, req, isTimeoutPending = false) {
+    const summary = store.summarize(rec, {
+      maxOutputChars: req.max_output_chars || config.maxResponseChars,
+      includeEvents: Boolean(req.include_events),
+      includeTurns: Boolean(req.include_turns),
+    });
+    if (isTimeoutPending) {
+      return {
+        ...summary,
+        still_running: true,
+        hint: "Agent is still running in background (returned early to prevent MCP call timeout). Call wait_agents or get_agent with this agent_id to collect the final output.",
+      };
+    }
+    return summary;
+  }
+
+  async function runAgent(req) {
+    const record = await prepareAgentRecord(req, { status: "running" });
+    const execPromise = executeTurn(record, req, { isResume: false });
+    execPromise.catch(() => {
+      // Errors are persisted inside the store record
+    });
+
+    const waitTimeoutMs =
+      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
+        ? Number(req.wait_timeout_ms)
+        : config.defaultWaitTimeoutMs ?? 120000;
+
+    const current = await store.waitForOne(record.agent_id, waitTimeoutMs);
+    const stillActive = current.status === "running" || current.status === "queued";
+    return formatWaitResult(current, req, stillActive);
+  }
+
+  async function spawnAgent(req) {
+    const record = await prepareAgentRecord(req, { status: "running" });
+    const executionPromise = executeTurn(record, req, { isResume: false });
+    executionPromise.catch(() => {
+      // Errors are persisted inside the store record
+    });
+    return makeHandle(record);
+  }
+
+  /**
+   * Prepare all task records immediately in "queued" state and drain them
+   * asynchronously with bounded concurrency.
+   */
+  async function spawnBatch(tasks, { concurrency = 4, onItemDone } = {}) {
+    const limit = Math.max(1, Number(concurrency) || 1);
+
+    // Pre-validate every task before allocating any store records or git worktrees
+    for (const task of tasks) {
+      const backendId = registry.normalizeId(task.backend);
+      registry.getBackend(backendId);
+      resolveCwd(task.cwd);
+      parseContextWindow(task.context_window);
+    }
+
+    const items = [];
+    try {
+      for (const task of tasks) {
+        const record = await prepareAgentRecord(task, { status: "queued" });
+        store.setControl(record.agent_id, {
+          cancel: (reason = "Cancelled while queued") => {
+            const cur = store.get(record.agent_id);
+            if (!cur || cur.status !== "queued") return;
+            store.update(record.agent_id, {
+              status: "cancelled",
+              finished_at: new Date().toISOString(),
+              duration_ms: 0,
+              error: reason,
+            });
+          },
+          child: null,
+        });
+        items.push({ record, task });
+      }
+    } catch (err) {
+      for (const item of items) {
+        if (item.record.worktree?.path) {
+          await removeWorktree(item.record.worktree.repoRoot, item.record.worktree.path, {
+            deleteBranch: true,
+            branch: item.record.worktree.branch,
+          }).catch(() => {});
+        }
+        store.remove(item.record.agent_id);
+      }
+      throw err;
+    }
+
+    let nextIdx = 0;
+    async function worker() {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= items.length) return;
+        const { record, task } = items[idx];
+        const latest = store.get(record.agent_id);
+        if (!latest || latest.status !== "queued") {
+          continue;
+        }
+        store.update(record.agent_id, {
+          status: "running",
+          started_at: new Date().toISOString(),
+        });
+        const finished = await executeTurn(latest, task, { isResume: false });
+        if (onItemDone) {
+          try {
+            await onItemDone(finished, idx);
+          } catch {
+            // ignore callback errors
+          }
+        }
+      }
+    }
+
+    const workerCount = Math.min(limit, items.length);
+    for (let i = 0; i < workerCount; i += 1) {
+      worker().catch(() => {});
+    }
+
+    return items.map((it) => makeHandle(store.get(it.record.agent_id)));
   }
 
   async function sendToAgent(req) {
@@ -326,8 +489,8 @@ export function createRunner({ registry, store, config }) {
       if (!sourceRecord) {
         throw new Error(`Agent not found: ${req.agent_id}`);
       }
-      if (sourceRecord.status === "running") {
-        throw new Error(`Agent ${req.agent_id} is currently running; wait or cancel before sending.`);
+      if (sourceRecord.status === "running" || sourceRecord.status === "queued") {
+        throw new Error(`Agent ${req.agent_id} is currently ${sourceRecord.status}; wait or cancel before sending.`);
       }
     }
 
@@ -343,6 +506,10 @@ export function createRunner({ registry, store, config }) {
     }
 
     const cwd = req.cwd ? resolveCwd(req.cwd) : sourceRecord?.cwd || process.cwd();
+    const nextContextWindow =
+      req.context_window !== undefined
+        ? parseContextWindow(req.context_window)
+        : sourceRecord?.context_window ?? null;
     const isFork = Boolean(req.fork);
     let targetRecord;
 
@@ -361,6 +528,7 @@ export function createRunner({ registry, store, config }) {
         backend: backendId,
         model: req.model || sourceRecord?.model || null,
         reasoning_effort: req.reasoning_effort || sourceRecord?.reasoning_effort || null,
+        context_window: nextContextWindow,
         agent_profile: req.agent_profile || sourceRecord?.agent_profile || null,
         permission_mode: normalizePermissionMode(
           req.permission_mode || sourceRecord?.permission_mode,
@@ -379,6 +547,7 @@ export function createRunner({ registry, store, config }) {
         error: null,
         model: req.model || sourceRecord.model,
         reasoning_effort: req.reasoning_effort || sourceRecord.reasoning_effort,
+        context_window: nextContextWindow,
         permission_mode: normalizePermissionMode(
           req.permission_mode || sourceRecord.permission_mode,
           config.defaultPermissionMode || "workspace_write"
@@ -391,28 +560,32 @@ export function createRunner({ registry, store, config }) {
       session_id: sessionId,
       fork: isFork,
       cwd,
+      context_window: nextContextWindow,
     };
 
+    const execPromise = executeTurn(targetRecord, turnReq, { isResume: true });
+    execPromise.catch(() => {});
+
     if (req.wait === false) {
-      const execPromise = executeTurn(targetRecord, turnReq, { isResume: true });
-      execPromise.catch(() => {});
       return {
         agent_id: targetRecord.agent_id,
         name: targetRecord.name,
         backend: targetRecord.backend,
         model: targetRecord.model,
+        context_window: nextContextWindow,
         session_id: sessionId,
         forked: isFork,
         status: "running",
       };
     }
 
-    const completed = await executeTurn(targetRecord, turnReq, { isResume: true });
-    return store.summarize(completed, {
-      maxOutputChars: req.max_output_chars || config.maxResponseChars,
-      includeEvents: Boolean(req.include_events),
-      includeTurns: Boolean(req.include_turns),
-    });
+    const waitTimeoutMs =
+      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
+        ? Number(req.wait_timeout_ms)
+        : config.defaultWaitTimeoutMs ?? 120000;
+    const current = await store.waitForOne(targetRecord.agent_id, waitTimeoutMs);
+    const stillActive = current.status === "running" || current.status === "queued";
+    return formatWaitResult(current, req, stillActive);
   }
 
   function cancelAgent(agentId, reason = "Cancelled by user") {
@@ -421,19 +594,36 @@ export function createRunner({ registry, store, config }) {
       throw new Error(`Agent not found: ${agentId}`);
     }
     const ctrl = activeProcesses.get(agentId) || store.getControl(agentId);
-    if (!ctrl || rec.status !== "running") {
+    if (!ctrl || (rec.status !== "running" && rec.status !== "queued")) {
       return {
         agent_id: agentId,
         cancelled: false,
         status: rec.status,
-        note: "Agent is not currently running",
+        note: "Agent is not currently active",
       };
     }
+    const wasQueued = rec.status === "queued";
     ctrl.cancel(reason);
     return {
       agent_id: agentId,
       cancelled: true,
-      status: "cancelling",
+      status: wasQueued ? "cancelled" : "cancelling",
+    };
+  }
+
+  function cancelAll(reason = "Cancelled all active agents") {
+    const targets = [
+      ...store.list({ status: "running", limit: 0 }),
+      ...store.list({ status: "queued", limit: 0 }),
+    ];
+    const cancelledIds = [];
+    for (const rec of targets) {
+      const res = cancelAgent(rec.agent_id, reason);
+      if (res.cancelled) cancelledIds.push(rec.agent_id);
+    }
+    return {
+      cancelled_count: cancelledIds.length,
+      agent_ids: cancelledIds,
     };
   }
 
@@ -457,8 +647,10 @@ export function createRunner({ registry, store, config }) {
   return {
     runAgent,
     spawnAgent,
+    spawnBatch,
     sendToAgent,
     cancelAgent,
+    cancelAll,
     cleanupWorktreeForAgent,
     cleanupAllRunning,
   };

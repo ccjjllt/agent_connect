@@ -41,6 +41,20 @@ export function cleanupPaths(paths = []) {
   for (const p of paths) {
     if (!p) continue;
     try {
+      const stat = fs.lstatSync(p);
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(p);
+        continue;
+      }
+      if (stat.isDirectory()) {
+        // Belt-and-suspenders: unlink any top-level symlinks first so symlink targets
+        // (e.g. ~/.grok/* inside an overlay dir) are never touched.
+        for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) {
+            fs.unlinkSync(path.join(p, entry.name));
+          }
+        }
+      }
       fs.rmSync(p, { recursive: true, force: true });
     } catch {
       // ignore cleanup failures

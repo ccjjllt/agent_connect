@@ -3,7 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
-import { parseSimpleTomlKeys } from "../utils/text.mjs";
+import {
+  parseContextWindow,
+  parseTomlSections,
+} from "../utils/text.mjs";
 import {
   createTempFile,
   filterModels,
@@ -20,6 +23,7 @@ const CAPABILITIES = {
   worktreeIsolation: true,
   imageInput: false,
   agentProfiles: true,
+  contextWindow: true,
 };
 
 function getGrokHome() {
@@ -31,11 +35,122 @@ function getGrokHome() {
 function readGrokConfig() {
   try {
     const p = path.join(getGrokHome(), "config.toml");
-    if (!fs.existsSync(p)) return {};
-    return parseSimpleTomlKeys(fs.readFileSync(p, "utf8"));
+    if (!fs.existsSync(p)) return { defaultModel: null, defaultReasoningEffort: null };
+    const parsed = parseTomlSections(fs.readFileSync(p, "utf8"));
+    return {
+      defaultModel: parsed.models?.default || parsed._root?.model || null,
+      defaultReasoningEffort:
+        parsed.models?.default_reasoning_effort || parsed._root?.reasoning_effort || null,
+    };
   } catch {
-    return {};
+    return { defaultModel: null, defaultReasoningEffort: null };
   }
+}
+
+function stripTomlInlineComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote === '"') {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#") {
+      return line.slice(0, i).trim();
+    }
+  }
+  return line.trim();
+}
+
+export function upsertModelContextWindowToml(tomlText, targetModel, tokens) {
+  const lines = tomlText ? tomlText.split(/\r?\n/) : [];
+  const headerMatches = new Set([
+    `[model.${JSON.stringify(targetModel)}]`,
+    `[model.${targetModel}]`,
+    `[model.'${targetModel}']`,
+  ]);
+
+  let inTargetSection = false;
+  let foundSection = false;
+  let replacedKey = false;
+  const out = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const cleanLine = stripTomlInlineComment(line);
+
+    if (cleanLine.startsWith("[") && cleanLine.endsWith("]")) {
+      if (inTargetSection && !replacedKey) {
+        out.push(`context_window = ${tokens}`);
+        replacedKey = true;
+      }
+      inTargetSection = headerMatches.has(cleanLine);
+      if (inTargetSection) foundSection = true;
+      out.push(line);
+      continue;
+    }
+
+    if (inTargetSection && /^\s*context_window\s*=/.test(cleanLine)) {
+      out.push(`context_window = ${tokens}`);
+      replacedKey = true;
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  if (inTargetSection && !replacedKey) {
+    out.push(`context_window = ${tokens}`);
+  }
+
+  if (!foundSection) {
+    if (out.length > 0 && out[out.length - 1] !== "") {
+      out.push("");
+    }
+    out.push(`[model.${JSON.stringify(targetModel)}]`);
+    out.push(`context_window = ${tokens}`);
+  }
+
+  return out.join("\n").replace(/\n+$/, "") + "\n";
+}
+
+function createGrokConfigOverlay(realGrokHome, targetModel, tokens) {
+  const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-connect-grokhome-"));
+  let baseToml = "";
+
+  if (realGrokHome && fs.existsSync(realGrokHome)) {
+    for (const entry of fs.readdirSync(realGrokHome)) {
+      if (entry === "config.toml" || entry.endsWith(".lock")) continue;
+      const src = path.join(realGrokHome, entry);
+      const dst = path.join(overlayDir, entry);
+      try {
+        fs.symlinkSync(src, dst);
+      } catch {
+        // ignore non-symlinkable transient entries
+      }
+    }
+    const cfgPath = path.join(realGrokHome, "config.toml");
+    if (fs.existsSync(cfgPath)) {
+      baseToml = fs.readFileSync(cfgPath, "utf8");
+    }
+  }
+
+  const nextToml = upsertModelContextWindowToml(baseToml, targetModel, tokens);
+  fs.writeFileSync(path.join(overlayDir, "config.toml"), nextToml, "utf8");
+  return overlayDir;
 }
 
 function readGrokModelsCache() {
@@ -59,6 +174,11 @@ function readGrokModelsCache() {
         provider: info.model_family || "xai",
         description: info.description || "",
         context_window: info.context_window ?? null,
+        context_windows: Array.isArray(info.context_windows)
+          ? info.context_windows
+          : info.context_window
+          ? [info.context_window]
+          : [],
         reasoning_efforts: efforts,
         default_reasoning_effort: info.reasoning_effort ?? null,
         hidden: Boolean(info.hidden),
@@ -163,10 +283,10 @@ export const grokBackend = {
       authNote,
       defaultModel:
         config?.backends?.grok?.defaultModel ||
-        grokCfg.model ||
+        grokCfg.defaultModel ||
         cliInfo.defaultModel ||
         null,
-      defaultReasoningEffort: grokCfg.reasoning_effort || null,
+      defaultReasoningEffort: grokCfg.defaultReasoningEffort || null,
       modelCount: mergedModels.filter((m) => !m.hidden).length,
       totalModelCount: mergedModels.length,
       capabilities: CAPABILITIES,
@@ -190,7 +310,7 @@ export const grokBackend = {
       backend: this.id,
       default_model:
         config?.backends?.grok?.defaultModel ||
-        grokCfg.model ||
+        grokCfg.defaultModel ||
         cliInfo.defaultModel ||
         null,
       authenticated: !cliInfo.unauthenticated,
@@ -239,6 +359,19 @@ export const grokBackend = {
     const model = req.model || config?.backends?.grok?.defaultModel;
     if (model) {
       args.push("-m", model);
+    }
+
+    const extraEnv = { ...(req.env || {}) };
+    const contextTokens = parseContextWindow(req.context_window);
+    if (contextTokens) {
+      const grokCfg = readGrokConfig();
+      const targetModel = model || grokCfg.defaultModel || "grok-4.7";
+      const realGrokHome = extraEnv.GROK_HOME
+        ? path.resolve(extraEnv.GROK_HOME)
+        : getGrokHome();
+      const overlayDir = createGrokConfigOverlay(realGrokHome, targetModel, contextTokens);
+      cleanupPaths.push(overlayDir);
+      extraEnv.GROK_HOME = overlayDir;
     }
 
     if (req.reasoning_effort) {
@@ -306,7 +439,7 @@ export const grokBackend = {
       args,
       stdinText: null,
       cwd: req.cwd,
-      env: buildChildEnv(req.env),
+      env: buildChildEnv(extraEnv),
       cleanupPaths,
       outputFilePath: null,
       parserMode: "jsonl",
@@ -399,6 +532,14 @@ export const grokBackend = {
 
       getLiveEvents() {
         return events;
+      },
+
+      getLiveText() {
+        return textChunks.join("").trim();
+      },
+
+      getLiveReasoning() {
+        return thoughtChunks.join("").trim();
       },
 
       finalize({ stdout = "", stderr = "", exitCode } = {}) {

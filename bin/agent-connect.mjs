@@ -11,6 +11,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const BIN_PATH = path.resolve(__dirname, "agent-connect.mjs");
+const STATUSLINE_PATH = path.resolve(__dirname, "statusline.mjs");
+const CUSTOM_AGENTS = ["codex-agent", "opencode-agent", "grok-agent"];
 
 function parseArgs(argv) {
   const flags = {};
@@ -66,6 +68,46 @@ function getAgySkillTargetPath() {
   );
 }
 
+function getAgyAgentsDir() {
+  return path.join(os.homedir(), ".gemini", "config", "agents");
+}
+
+function getAgySettingsPath() {
+  return path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+function readAgySettings() {
+  try {
+    const p = getAgySettingsPath();
+    if (!fs.existsSync(p)) return null;
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function getStatusLineInfo() {
+  const settings = readAgySettings();
+  const sl = settings?.statusLine;
+  const cmd = typeof sl?.command === "string" ? sl.command : "";
+  const isAgentConnect = cmd.includes("agent-connect") || cmd.includes("statusline.mjs");
+  return {
+    configured: Boolean(sl && sl.enabled !== false && isAgentConnect),
+    stack_with_default: Boolean(sl?.stack_with_default),
+    command: cmd || null,
+    settings_path: getAgySettingsPath(),
+  };
+}
+
+function getInstalledCustomAgents() {
+  const dir = getAgyAgentsDir();
+  return CUSTOM_AGENTS.filter(
+    (name) =>
+      fs.existsSync(path.join(dir, `${name}.md`)) ||
+      fs.existsSync(path.join(dir, name, "agent.md"))
+  );
+}
+
 function isRegisteredInAgyConfig() {
   try {
     const p = getAgyMcpConfigPath();
@@ -83,6 +125,8 @@ async function cmdDoctor(flags) {
   const agyBin = resolveBinary("agy");
   const mcpRegistered = isRegisteredInAgyConfig();
   const skillInstalled = fs.existsSync(getAgySkillTargetPath());
+  const statusLine = getStatusLineInfo();
+  const installedAgents = getInstalledCustomAgents();
 
   const report = {
     node: process.version,
@@ -94,6 +138,8 @@ async function cmdDoctor(flags) {
       mcp_config_path: getAgyMcpConfigPath(),
       skill_installed: skillInstalled,
       skill_path: getAgySkillTargetPath(),
+      status_line: statusLine,
+      custom_agents: installedAgents,
     },
   };
 
@@ -121,6 +167,18 @@ async function cmdDoctor(flags) {
   console.log(`  agy binary:    ${agyBin || "(not found)"}`);
   console.log(`  MCP server:    ${mcpRegistered ? "registered (agent-connect)" : "not registered (run: agent-connect install-agy)"}`);
   console.log(`  Skill:         ${skillInstalled ? getAgySkillTargetPath() : "not installed"}`);
+  console.log(
+    `  StatusLine:    ${
+      statusLine.configured
+        ? `enabled (stack_with_default=${statusLine.stack_with_default})`
+        : "not configured (run: agent-connect install-agy)"
+    }`
+  );
+  console.log(
+    `  Subagents:     ${
+      installedAgents.length > 0 ? installedAgents.join(", ") : "not installed"
+    }`
+  );
 }
 
 async function cmdModels(positional, flags) {
@@ -150,8 +208,13 @@ async function cmdModels(positional, flags) {
         m.reasoning_efforts && m.reasoning_efforts.length > 0
           ? ` [efforts: ${m.reasoning_efforts.join(",")}]`
           : "";
-      const ctxWin = m.context_window ? ` (${Math.round(m.context_window / 1000)}k)` : "";
-      console.log(`  - ${m.id}${ctxWin}${efforts}`);
+      const ctxWinList =
+        Array.isArray(m.context_windows) && m.context_windows.length > 1
+          ? ` (${m.context_windows.map((w) => `${Math.round(w / 1000)}k`).join("/")})`
+          : m.context_window
+          ? ` (${Math.round(m.context_window / 1000)}k)`
+          : "";
+      console.log(`  - ${m.id}${ctxWinList}${efforts}`);
     }
     if (Array.isArray(entry.agents) && entry.agents.length > 0) {
       console.log(`Agents: ${entry.agents.map((a) => `${a.id} (${a.mode})`).join(", ")}`);
@@ -163,7 +226,7 @@ async function cmdRun(positional, flags) {
   const backend = positional[0] || flags.backend;
   const prompt = flags.prompt || flags.p || positional.slice(1).join(" ");
   if (!backend || !prompt) {
-    console.error("Usage: agent-connect run <codex|opencode|grok> --prompt \"...\" [--model ...] [--effort ...] [--cwd ...] [--mode ...] [--worktree]");
+    console.error("Usage: agent-connect run <codex|opencode|grok> --prompt \"...\" [--model ...] [--effort ...] [--context-window 500k] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]");
     process.exit(1);
   }
   const ctx = createBridgeContext();
@@ -172,6 +235,11 @@ async function cmdRun(positional, flags) {
     prompt,
     model: flags.model || flags.m,
     reasoning_effort: flags.effort || flags["reasoning-effort"],
+    context_window: flags["context-window"] || flags.context_window,
+    wait_timeout_ms:
+      flags["wait-timeout"] !== undefined
+        ? Number(flags["wait-timeout"])
+        : 0,
     cwd: flags.cwd,
     permission_mode: flags.mode || flags["permission-mode"],
     role: flags.role,
@@ -193,6 +261,8 @@ async function cmdInstallAgy(flags) {
   const agyBin = resolveBinary("agy");
   const skillSrc = path.join(PROJECT_ROOT, "antigravity", "skills", "agent-connect", "SKILL.md");
   const skillDst = getAgySkillTargetPath();
+  const agentsDir = getAgyAgentsDir();
+  const settingsPath = getAgySettingsPath();
 
   if (flags.uninstall) {
     if (agyBin) {
@@ -214,7 +284,19 @@ async function cmdInstallAgy(flags) {
     if (fs.existsSync(skillDir)) {
       fs.rmSync(skillDir, { recursive: true, force: true });
     }
-    console.log("Uninstalled agent-connect MCP server and Antigravity skill.");
+    for (const name of CUSTOM_AGENTS) {
+      fs.rmSync(path.join(agentsDir, `${name}.md`), { force: true });
+      fs.rmSync(path.join(agentsDir, name), { recursive: true, force: true });
+    }
+    const settings = readAgySettings();
+    if (settings?.statusLine) {
+      const cmd = String(settings.statusLine.command || "");
+      if (cmd.includes("agent-connect") || cmd.includes("statusline.mjs")) {
+        delete settings.statusLine;
+        fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+      }
+    }
+    console.log("Uninstalled agent-connect MCP server, skill, custom agents, and statusLine.");
     return;
   }
 
@@ -247,9 +329,43 @@ async function cmdInstallAgy(flags) {
   fs.mkdirSync(path.dirname(skillDst), { recursive: true });
   fs.copyFileSync(skillSrc, skillDst);
 
+  // Install native Antigravity subagent wrappers (codex-agent, opencode-agent, grok-agent)
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const installedAgents = [];
+  for (const name of CUSTOM_AGENTS) {
+    const src = path.join(PROJECT_ROOT, "antigravity", "agents", `${name}.md`);
+    const dst = path.join(agentsDir, `${name}.md`);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, dst);
+      installedAgents.push(name);
+    }
+  }
+
+  // Configure stacked Antigravity statusLine in ~/.gemini/antigravity-cli/settings.json
+  const statusLineCmd = `${process.execPath} ${STATUSLINE_PATH}`;
+  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+  const settings = readAgySettings() || {};
+  const existingCmd = String(settings.statusLine?.command || "");
+  const isOurs = existingCmd.includes("agent-connect") || existingCmd.includes("statusline.mjs");
+  let statusLineState = "skipped (custom statusLine already configured; pass --force-statusline to overwrite)";
+
+  if (!settings.statusLine || isOurs || flags["force-statusline"]) {
+    settings.statusLine = {
+      type: "command",
+      command: statusLineCmd,
+      padding: 0,
+      enabled: true,
+      stack_with_default: true,
+    };
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+    statusLineState = `${statusLineCmd} (stack_with_default: true)`;
+  }
+
   console.log("Installed agent-connect for Antigravity CLI:");
   console.log(`  MCP command: ${process.execPath} ${BIN_PATH} serve`);
   console.log(`  Skill path:  ${skillDst}`);
+  console.log(`  Subagents:   ${installedAgents.join(", ")}`);
+  console.log(`  StatusLine:  ${statusLineState}`);
 }
 
 function printHelp() {
@@ -257,11 +373,12 @@ function printHelp() {
 
 Usage:
   agent-connect [serve]                 Start MCP stdio server (default)
+  agent-connect statusline              Render live Antigravity statusLine output
   agent-connect doctor [--json]         Check installed CLIs, auth, models, and agy setup
   agent-connect models [backend]        List/filter models (backend: all|codex|opencode|grok)
   agent-connect run <backend> -p "..."  Run a quick one-shot turn from terminal
-  agent-connect install-agy             Register MCP server & skill in Antigravity CLI
-  agent-connect install-agy --uninstall Remove MCP server & skill from Antigravity CLI
+  agent-connect install-agy             Register MCP, skill, native subagents & statusLine in agy
+  agent-connect install-agy --uninstall Remove MCP, skill, native subagents & statusLine from agy
 `);
 }
 
@@ -272,6 +389,11 @@ async function main() {
   if (!sub || sub === "serve") {
     const ctx = createBridgeContext();
     ctx.startMcpServer();
+    return;
+  }
+
+  if (sub === "statusline") {
+    await import("./statusline.mjs");
     return;
   }
 

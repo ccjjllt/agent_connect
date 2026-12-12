@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
 import {
@@ -22,18 +25,89 @@ const CAPABILITIES = {
 const CACHE_TTL_MS = 60_000;
 let modelsCache = { ts: 0, models: [] };
 let agentsCache = { ts: 0, agents: [] };
+let debugConfigCache = { ts: 0, metaByModel: new Map() };
+
+function readOpencodeModelsCacheFile() {
+  const metaMap = new Map();
+  try {
+    const cacheFile = path.join(os.homedir(), ".cache", "opencode", "models.json");
+    if (!fs.existsSync(cacheFile)) return metaMap;
+    const raw = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    for (const [providerId, pval] of Object.entries(raw || {})) {
+      const modelsObj = pval?.models;
+      if (!modelsObj || typeof modelsObj !== "object") continue;
+      for (const [modelId, mval] of Object.entries(modelsObj)) {
+        if (!mval || typeof mval !== "object") continue;
+        const fullId = `${providerId}/${modelId}`;
+        metaMap.set(fullId, {
+          name: mval.name || modelId,
+          context_window: mval.limit?.context ?? null,
+        });
+      }
+    }
+  } catch {
+    // ignore cache parse errors
+  }
+  return metaMap;
+}
+
+async function fetchOpencodeDebugConfigMeta(binPath, refresh = false) {
+  const now = Date.now();
+  if (!refresh && debugConfigCache.metaByModel.size > 0 && now - debugConfigCache.ts < CACHE_TTL_MS) {
+    return debugConfigCache.metaByModel;
+  }
+  const metaByModel = new Map();
+  const res = await execFileQuick(binPath, ["debug", "config"], {
+    env: buildChildEnv(),
+    timeoutMs: 12000,
+  });
+  if (!res.ok) return debugConfigCache.metaByModel;
+  try {
+    const docs = JSON.parse(res.stdout);
+    if (!Array.isArray(docs)) return debugConfigCache.metaByModel;
+    for (const doc of docs) {
+      const providers = doc?.info?.providers;
+      if (!providers || typeof providers !== "object") continue;
+      for (const [providerId, pval] of Object.entries(providers)) {
+        const modelsObj = pval?.models;
+        if (!modelsObj || typeof modelsObj !== "object") continue;
+        for (const [modelId, mval] of Object.entries(modelsObj)) {
+          if (!mval || typeof mval !== "object") continue;
+          const fullId = `${providerId}/${modelId}`;
+          const prev = metaByModel.get(fullId) || {};
+          const efforts = Array.isArray(mval.capabilities?.reasoning?.effort)
+            ? mval.capabilities.reasoning.effort
+            : prev.reasoning_efforts || [];
+          metaByModel.set(fullId, {
+            name: mval.name || prev.name || modelId,
+            context_window: mval.limit?.context ?? prev.context_window ?? null,
+            reasoning_efforts: efforts,
+          });
+        }
+      }
+    }
+    debugConfigCache = { ts: now, metaByModel };
+    return metaByModel;
+  } catch {
+    return debugConfigCache.metaByModel;
+  }
+}
 
 async function fetchOpencodeModels(binPath, refresh = false) {
   const now = Date.now();
   if (!refresh && modelsCache.models.length > 0 && now - modelsCache.ts < CACHE_TTL_MS) {
     return modelsCache.models;
   }
-  const res = await execFileQuick(binPath, ["models"], {
-    env: buildChildEnv(),
-    timeoutMs: 12000,
-  });
+  const [res, debugMeta] = await Promise.all([
+    execFileQuick(binPath, ["models"], {
+      env: buildChildEnv(),
+      timeoutMs: 12000,
+    }),
+    fetchOpencodeDebugConfigMeta(binPath, refresh),
+  ]);
   if (!res.ok) return modelsCache.models;
 
+  const fileMeta = readOpencodeModelsCacheFile();
   const lines = res.stdout
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -42,14 +116,16 @@ async function fetchOpencodeModels(binPath, refresh = false) {
   const models = lines.map((id) => {
     const slashIdx = id.indexOf("/");
     const provider = slashIdx !== -1 ? id.slice(0, slashIdx) : "unknown";
-    const name = slashIdx !== -1 ? id.slice(slashIdx + 1) : id;
+    const fallbackName = slashIdx !== -1 ? id.slice(slashIdx + 1) : id;
+    const fMeta = fileMeta.get(id) || {};
+    const dMeta = debugMeta.get(id) || {};
     return {
       id,
-      name,
+      name: dMeta.name || fMeta.name || fallbackName,
       provider,
       description: "",
-      context_window: null,
-      reasoning_efforts: [],
+      context_window: dMeta.context_window ?? fMeta.context_window ?? null,
+      reasoning_efforts: dMeta.reasoning_efforts || [],
       default_reasoning_effort: null,
       hidden: false,
     };
@@ -271,6 +347,7 @@ export const opencodeBackend = {
     const events = [];
     const rawNonJsonLines = [];
     const errors = [];
+    let lastPushKind = null;
     let sawJsonEvent = false;
     let usage = null;
     let cost = null;
@@ -294,6 +371,13 @@ export const opencodeBackend = {
         if (seenFinalTexts.has(txt)) return;
         seenFinalTexts.add(txt);
       }
+      if (textChunks.length > 0 && (isSnapshot || lastPushKind === "snapshot")) {
+        const prev = textChunks[textChunks.length - 1];
+        if (!/\s$/.test(prev) && !/^\s/.test(txt)) {
+          textChunks.push("\n\n");
+        }
+      }
+      lastPushKind = isSnapshot ? "snapshot" : "delta";
       textChunks.push(txt);
     }
 
@@ -385,6 +469,14 @@ export const opencodeBackend = {
 
       getLiveEvents() {
         return events;
+      },
+
+      getLiveText() {
+        return textChunks.join("").trim();
+      },
+
+      getLiveReasoning() {
+        return reasoningChunks.join("").trim();
       },
 
       finalize({ stdout = "", stderr = "", exitCode } = {}) {

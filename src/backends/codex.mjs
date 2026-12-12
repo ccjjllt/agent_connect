@@ -7,7 +7,7 @@ import {
   isGitRepo,
   resolveBinary,
 } from "../utils/paths.mjs";
-import { parseSimpleTomlKeys } from "../utils/text.mjs";
+import { parseContextWindow, parseSimpleTomlKeys } from "../utils/text.mjs";
 import {
   composePromptWithRole,
   createEmptyTempDir,
@@ -27,6 +27,7 @@ const CAPABILITIES = {
   worktreeIsolation: true,
   imageInput: true,
   agentProfiles: true,
+  contextWindow: true,
 };
 
 function getCodexHome() {
@@ -78,6 +79,7 @@ function readCodexModelsCache() {
       provider: "openai",
       description: m.description || "",
       context_window: m.context_window ?? null,
+      max_context_window: m.max_context_window ?? null,
       default_reasoning_effort: m.default_reasoning_level ?? null,
       reasoning_efforts: Array.isArray(m.supported_reasoning_levels)
         ? m.supported_reasoning_levels.map((r) => (typeof r === "string" ? r : r.effort)).filter(Boolean)
@@ -172,6 +174,7 @@ export const codexBackend = {
     );
     const model = req.model || config?.backends?.codex?.defaultModel;
     const effort = req.reasoning_effort;
+    const contextTokens = parseContextWindow(req.context_window);
     const cleanupPaths = [];
 
     // Native review mode (`codex review`) when requested and no structured schema is needed
@@ -179,6 +182,7 @@ export const codexBackend = {
       const args = ["review"];
       if (model) args.push("-c", `model=${JSON.stringify(model)}`);
       if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+      if (contextTokens) args.push("-c", `model_context_window=${contextTokens}`);
       if (req.reviewScope === "base" && req.base_branch) {
         args.push("--base", req.base_branch);
       } else if (req.reviewScope === "commit" && req.commit_sha) {
@@ -264,6 +268,9 @@ export const codexBackend = {
     }
     if (effort) {
       args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+    }
+    if (contextTokens) {
+      args.push("-c", `model_context_window=${contextTokens}`);
     }
     if (schemaFile) {
       args.push("--output-schema", schemaFile);
@@ -393,6 +400,17 @@ export const codexBackend = {
 
       getLiveEvents() {
         return events;
+      },
+
+      getLiveText() {
+        if (agentMessages.length > 0) return agentMessages[agentMessages.length - 1];
+        if (lastAgentText) return lastAgentText;
+        if (rawNonJsonLines.length > 0) return rawNonJsonLines.join("\n").trim();
+        return "";
+      },
+
+      getLiveReasoning() {
+        return reasoningParts.join("\n\n").trim();
       },
 
       finalize({ stdout = "", stderr = "", exitCode, outputFileText = "" } = {}) {
