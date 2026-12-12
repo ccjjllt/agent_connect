@@ -24,6 +24,7 @@ export function createAgentStore({
   const ownerPid = Number(process.env.AGENT_CONNECT_OWNER_PID || process.ppid) || process.pid;
   const livePath = path.join(liveDir, `${ownerPid}.json`);
   let lastLiveWriteMs = 0;
+  let lastPruneMs = 0;
   let liveWriteTimer = null;
 
   function isPidAlive(pid) {
@@ -68,7 +69,9 @@ export function createAgentStore({
     };
   }
 
-  function pruneStaleLiveFiles() {
+  function pruneStaleLiveFiles(now = Date.now()) {
+    if (lastPruneMs && now - lastPruneMs < 60_000) return;
+    lastPruneMs = now;
     try {
       if (!fs.existsSync(liveDir)) return;
       for (const name of fs.readdirSync(liveDir)) {
@@ -122,7 +125,7 @@ export function createAgentStore({
       fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
       fs.renameSync(tmpPath, livePath);
       lastLiveWriteMs = Date.now();
-      pruneStaleLiveFiles();
+      pruneStaleLiveFiles(lastLiveWriteMs);
     } catch {
       // Best-effort live snapshot
     }
@@ -231,10 +234,14 @@ export function createAgentStore({
       const payload = {
         version: 1,
         updated_at: new Date().toISOString(),
-        agents: Array.from(merged.values()),
+        agents: Array.from(merged.values(), (a) =>
+          typeof a.output_text === "string" && a.output_text.length > 40000
+            ? { ...a, output_text: truncateText(a.output_text, 40000) }
+            : a
+        ),
       };
       const tmpPath = `${storePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
       fs.renameSync(tmpPath, storePath);
     } catch {
       // Best-effort persistence
@@ -256,6 +263,12 @@ export function createAgentStore({
   }
 
   loadFromDisk();
+  try {
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.rmSync(path.join(baseDir, "live.json"), { force: true });
+  } catch {
+    // ignore legacy live.json cleanup failures
+  }
   persistLiveSnapshot({ immediate: true });
 
   function createRecord(fields = {}) {
@@ -322,15 +335,6 @@ export function createAgentStore({
     }
     emitter.emit("change", rec);
     return rec;
-  }
-
-  function appendEvent(agentId, event) {
-    const rec = agents.get(agentId);
-    if (!rec) return;
-    rec.events.push(event);
-    if (rec.events.length > maxEventBuffer) {
-      rec.events = rec.events.slice(rec.events.length - maxEventBuffer);
-    }
   }
 
   function notifyLiveUpdate({ immediate = false } = {}) {
@@ -404,36 +408,58 @@ export function createAgentStore({
     return removed;
   }
 
-  function waitForOne(agentId, timeoutMs = 0) {
+  function waitForOne(agentId, timeoutMs = 0, signal = null) {
     const current = agents.get(agentId);
     if (!current) {
       return Promise.reject(new Error(`Unknown agent_id: ${agentId}`));
     }
-    if (isTerminalStatus(current.status)) {
+    if (isTerminalStatus(current.status) || signal?.aborted) {
       return Promise.resolve(current);
     }
 
     return new Promise((resolve) => {
       let timer = null;
-      const onDone = (rec) => {
-        if (timer) clearTimeout(timer);
+      let settled = false;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        emitter.removeListener(`done:${agentId}`, onDone);
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const finish = (rec) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(rec);
       };
-      emitter.once(`done:${agentId}`, onDone);
+      const onDone = (rec) => finish(rec);
+      const onAbort = () => finish(agents.get(agentId));
 
+      emitter.once(`done:${agentId}`, onDone);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          emitter.removeListener(`done:${agentId}`, onDone);
-          resolve(agents.get(agentId));
-        }, timeoutMs);
+        timer = setTimeout(() => finish(agents.get(agentId)), timeoutMs);
         timer.unref();
       }
     });
   }
 
-  async function waitForMany(agentIds, { mode = "all", timeout_ms = 300000 } = {}) {
+  async function waitForMany(agentIds, { mode = "all", timeout_ms = 300000, signal = null } = {}) {
     if (!Array.isArray(agentIds) || agentIds.length === 0) {
       return { completed: [], pending: [], timed_out: false };
+    }
+
+    const uniqueIds = [...new Set(agentIds)];
+    for (const id of uniqueIds) {
+      if (!agents.has(id)) {
+        throw new Error(`Unknown agent_id: ${id}`);
+      }
     }
 
     const start = Date.now();
@@ -442,26 +468,63 @@ export function createAgentStore({
       return !a || isTerminalStatus(a.status);
     };
 
-    if (mode === "any") {
-      const alreadyDone = agentIds.filter(isFinished);
-      if (alreadyDone.length === 0) {
-        await Promise.race([
-          ...agentIds.map((id) => waitForOne(id, timeout_ms)),
-        ]);
+    if (!signal?.aborted) {
+      if (mode === "any") {
+        const alreadyDone = uniqueIds.filter(isFinished);
+        if (alreadyDone.length === 0) {
+          await new Promise((resolve) => {
+            let timer = null;
+            let settled = false;
+            const listeners = [];
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              for (const [id, fn] of listeners) {
+                emitter.removeListener(`done:${id}`, fn);
+              }
+              if (signal) {
+                signal.removeEventListener("abort", finish);
+              }
+              resolve();
+            };
+
+            for (const id of uniqueIds) {
+              if (isFinished(id)) {
+                finish();
+                return;
+              }
+              const fn = () => finish();
+              listeners.push([id, fn]);
+              emitter.once(`done:${id}`, fn);
+            }
+            if (signal) {
+              signal.addEventListener("abort", finish, { once: true });
+            }
+            if (timeout_ms > 0) {
+              timer = setTimeout(finish, timeout_ms);
+              timer.unref();
+            }
+          });
+        }
+      } else {
+        await Promise.all(
+          uniqueIds.map((id) => {
+            if (isFinished(id)) return agents.get(id);
+            const elapsed = Date.now() - start;
+            const remaining = timeout_ms > 0 ? Math.max(1, timeout_ms - elapsed) : 0;
+            return waitForOne(id, remaining, signal);
+          })
+        );
       }
-    } else {
-      await Promise.all(
-        agentIds.map((id) => {
-          const elapsed = Date.now() - start;
-          const remaining = timeout_ms > 0 ? Math.max(1, timeout_ms - elapsed) : 0;
-          return waitForOne(id, remaining);
-        })
-      );
     }
 
     const completed = [];
     const pending = [];
-    for (const id of agentIds) {
+    for (const id of uniqueIds) {
       const rec = agents.get(id);
       if (!rec) continue;
       if (!isTerminalStatus(rec.status)) pending.push(rec);
@@ -471,7 +534,7 @@ export function createAgentStore({
     return {
       completed,
       pending,
-      timed_out: pending.length > 0 && (mode === "all" || completed.length === 0),
+      timed_out: !signal?.aborted && pending.length > 0 && (mode === "all" || completed.length === 0),
     };
   }
 
@@ -558,7 +621,6 @@ export function createAgentStore({
     createRecord,
     get,
     update,
-    appendEvent,
     notifyLiveUpdate,
     saveArtifact,
     saveNow,
@@ -573,14 +635,14 @@ export function createAgentStore({
     get runningCount() {
       let n = 0;
       for (const a of agents.values()) {
-        if (a.status === "running") n += 1;
+        if (a.host_pid === process.pid && a.status === "running") n += 1;
       }
       return n;
     },
     get queuedCount() {
       let n = 0;
       for (const a of agents.values()) {
-        if (a.status === "queued") n += 1;
+        if (a.host_pid === process.pid && a.status === "queued") n += 1;
       }
       return n;
     },

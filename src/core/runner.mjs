@@ -98,6 +98,7 @@ export function createRunner({ registry, store, config }) {
 
     const parser = backend.createOutputParser({ parserMode: inv.parserMode });
     const startedMs = Date.now();
+    let trackedSessionKey = null;
 
     return new Promise((resolve) => {
       let stdoutFull = "";
@@ -146,7 +147,7 @@ export function createRunner({ registry, store, config }) {
       };
 
       const cancel = (reason = "Cancelled by caller") => {
-        if (settled) return;
+        if (settled || cancelledReason) return;
         cancelledReason = reason;
         signalTree("SIGTERM");
         killTimer = setTimeout(() => {
@@ -172,9 +173,14 @@ export function createRunner({ registry, store, config }) {
         crlfDelay: Infinity,
       });
 
+      let lastEventCount = 0;
+      let lastEventTs = "";
+      let lastLiveText = "";
+      let lastLiveReasoning = "";
+
       rl.on("line", (line) => {
         stdoutFull += line + "\n";
-        if (stdoutFull.length > 512_000) {
+        if (stdoutFull.length > 600_000) {
           stdoutFull = stdoutFull.slice(stdoutFull.length - 512_000);
         }
         parser.feedLine(line);
@@ -182,20 +188,39 @@ export function createRunner({ registry, store, config }) {
         const liveSession = parser.getLiveSessionId?.();
         if (liveSession && liveSession !== record.session_id) {
           record.session_id = liveSession;
+          if (!trackedSessionKey) {
+            const newKey = `${record.backend}:${liveSession}`;
+            if (!activeSessions.has(newKey)) {
+              activeSessions.add(newKey);
+              trackedSessionKey = newKey;
+            }
+          }
           liveChanged = true;
         }
         const liveEvents = parser.getLiveEvents?.();
         if (Array.isArray(liveEvents)) {
-          record.events = liveEvents.slice(-1 * (config.maxEventBuffer || 200));
-          liveChanged = true;
+          const len = liveEvents.length;
+          const tailTs = len > 0 ? String(liveEvents[len - 1]?.timestamp || "") : "";
+          if (len !== lastEventCount || tailTs !== lastEventTs) {
+            lastEventCount = len;
+            lastEventTs = tailTs;
+            record.events = liveEvents.slice(-1 * (config.maxEventBuffer || 200));
+            liveChanged = true;
+          }
         }
         const liveText = parser.getLiveText?.();
-        if (typeof liveText === "string" && liveText) {
+        if (typeof liveText === "string" && liveText && liveText !== lastLiveText) {
+          lastLiveText = liveText;
           record.output_text = truncateText(liveText, config.maxResponseChars || 40000);
           liveChanged = true;
         }
         const liveReasoning = parser.getLiveReasoning?.();
-        if (typeof liveReasoning === "string" && liveReasoning) {
+        if (
+          typeof liveReasoning === "string" &&
+          liveReasoning &&
+          liveReasoning !== lastLiveReasoning
+        ) {
+          lastLiveReasoning = liveReasoning;
           record.reasoning_summary = truncateText(liveReasoning, 4000);
           liveChanged = true;
         }
@@ -216,6 +241,10 @@ export function createRunner({ registry, store, config }) {
         if (timeoutTimer) clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
         activeProcesses.delete(record.agent_id);
+        if (trackedSessionKey) {
+          activeSessions.delete(trackedSessionKey);
+          trackedSessionKey = null;
+        }
         try {
           rl.close();
         } catch {
@@ -390,13 +419,7 @@ export function createRunner({ registry, store, config }) {
     return summary;
   }
 
-  async function runAgent(req) {
-    const record = await prepareAgentRecord(req, { status: "running" });
-    const execPromise = executeTurn(record, req, { isResume: false });
-    execPromise.catch(() => {
-      // Errors are persisted inside the store record
-    });
-
+  async function waitWithAbort(agentId, req) {
     const waitTimeoutMs =
       req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
         ? Number(req.wait_timeout_ms)
@@ -405,15 +428,15 @@ export function createRunner({ registry, store, config }) {
     let abortHandler = null;
     if (req.signal) {
       if (req.signal.aborted) {
-        cancelAgent(record.agent_id, "Request aborted");
+        cancelAgent(agentId, "Request aborted");
       } else {
-        abortHandler = () => cancelAgent(record.agent_id, "Request aborted");
+        abortHandler = () => cancelAgent(agentId, "Request aborted");
         req.signal.addEventListener("abort", abortHandler, { once: true });
       }
     }
 
     try {
-      const current = await store.waitForOne(record.agent_id, waitTimeoutMs);
+      const current = await store.waitForOne(agentId, waitTimeoutMs, req.signal);
       const stillActive = current.status === "running" || current.status === "queued";
       return formatWaitResult(current, req, stillActive);
     } finally {
@@ -421,6 +444,16 @@ export function createRunner({ registry, store, config }) {
         req.signal.removeEventListener("abort", abortHandler);
       }
     }
+  }
+
+  async function runAgent(req) {
+    const record = await prepareAgentRecord(req, { status: "running" });
+    const execPromise = executeTurn(record, req, { isResume: false });
+    execPromise.catch(() => {
+      // Errors are persisted inside the store record
+    });
+
+    return waitWithAbort(record.agent_id, req);
   }
 
   async function spawnAgent(req) {
@@ -582,6 +615,7 @@ export function createRunner({ registry, store, config }) {
         });
       } else {
         targetRecord = store.update(sourceRecord.agent_id, {
+          host_pid: process.pid,
           status: "running",
           started_at: new Date().toISOString(),
           finished_at: null,
@@ -589,6 +623,7 @@ export function createRunner({ registry, store, config }) {
           model: req.model || sourceRecord.model,
           reasoning_effort: req.reasoning_effort || sourceRecord.reasoning_effort,
           context_window: nextContextWindow,
+          agent_profile: req.agent_profile || sourceRecord.agent_profile || null,
           permission_mode: normalizePermissionMode(
             req.permission_mode || sourceRecord.permission_mode,
             config.defaultPermissionMode || "auto_approve"
@@ -626,30 +661,7 @@ export function createRunner({ registry, store, config }) {
       };
     }
 
-    const waitTimeoutMs =
-      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
-        ? Number(req.wait_timeout_ms)
-        : config.defaultWaitTimeoutMs ?? 120000;
-
-    let abortHandler = null;
-    if (req.signal) {
-      if (req.signal.aborted) {
-        cancelAgent(targetRecord.agent_id, "Request aborted");
-      } else {
-        abortHandler = () => cancelAgent(targetRecord.agent_id, "Request aborted");
-        req.signal.addEventListener("abort", abortHandler, { once: true });
-      }
-    }
-
-    try {
-      const current = await store.waitForOne(targetRecord.agent_id, waitTimeoutMs);
-      const stillActive = current.status === "running" || current.status === "queued";
-      return formatWaitResult(current, req, stillActive);
-    } finally {
-      if (req.signal && abortHandler) {
-        req.signal.removeEventListener("abort", abortHandler);
-      }
-    }
+    return waitWithAbort(targetRecord.agent_id, req);
   }
 
   function cancelAgent(agentId, reason = "Cancelled by user") {
@@ -679,7 +691,7 @@ export function createRunner({ registry, store, config }) {
     const targets = [
       ...store.list({ status: "running", limit: 0 }),
       ...store.list({ status: "queued", limit: 0 }),
-    ];
+    ].filter((r) => r.host_pid === process.pid);
     const cancelledIds = [];
     for (const rec of targets) {
       const res = cancelAgent(rec.agent_id, reason);

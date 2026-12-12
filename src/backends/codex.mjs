@@ -7,7 +7,7 @@ import {
   isGitRepo,
   resolveBinary,
 } from "../utils/paths.mjs";
-import { parseContextWindow, parseSimpleTomlKeys } from "../utils/text.mjs";
+import { parseContextWindow, parseTomlSections } from "../utils/text.mjs";
 import {
   composePromptWithRole,
   createEmptyTempDir,
@@ -15,7 +15,10 @@ import {
   filterModels,
   isImageFile,
   normalizePermissionMode,
+  pushBoundedEvent,
 } from "./base.mjs";
+
+const versionCache = new Map();
 
 const CAPABILITIES = {
   modelSelection: true,
@@ -40,7 +43,7 @@ function readCodexConfig() {
   try {
     const p = path.join(getCodexHome(), "config.toml");
     if (!fs.existsSync(p)) return {};
-    return parseSimpleTomlKeys(fs.readFileSync(p, "utf8"));
+    return parseTomlSections(fs.readFileSync(p, "utf8"))._root;
   } catch {
     return {};
   }
@@ -120,14 +123,15 @@ export const codexBackend = {
     const binPath = this.resolveBin(config);
     const codexCfg = readCodexConfig();
     const auth = checkCodexAuth();
-    let version = null;
-    if (binPath) {
+    let version = binPath ? versionCache.get(binPath) || null : null;
+    if (binPath && !version) {
       const res = await execFileQuick(binPath, ["--version"], {
         env: buildChildEnv(),
         timeoutMs: 5000,
       });
       if (res.ok) {
         version = res.stdout.trim() || null;
+        if (version) versionCache.set(binPath, version);
       }
     }
     const models = readCodexModelsCache();
@@ -183,11 +187,6 @@ export const codexBackend = {
       if (model) args.push("-c", `model=${JSON.stringify(model)}`);
       if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
       if (contextTokens) args.push("-c", `model_context_window=${contextTokens}`);
-      const hasScopeFlag =
-        (req.reviewScope === "base" && Boolean(req.base_branch)) ||
-        (req.reviewScope === "commit" && Boolean(req.commit_sha)) ||
-        !req.reviewScope ||
-        req.reviewScope === "uncommitted";
       if (req.reviewScope === "base" && req.base_branch) {
         args.push("--base", req.base_branch);
       } else if (req.reviewScope === "commit" && req.commit_sha) {
@@ -197,19 +196,10 @@ export const codexBackend = {
       }
       if (req.title) args.push("--title", req.title);
       if (Array.isArray(req.extra_args)) args.push(...req.extra_args);
-      const composedPrompt = !hasScopeFlag
-        ? composePromptWithRole(req.prompt, {
-            role: req.role,
-            system_prompt: req.system_prompt,
-          }).trim()
-        : "";
-      if (composedPrompt) {
-        args.push("-");
-      }
       return {
         bin,
         args,
-        stdinText: composedPrompt || null,
+        stdinText: null,
         cwd,
         env: buildChildEnv(req.env),
         cleanupPaths,
@@ -364,7 +354,11 @@ export const codexBackend = {
         if (ev.type === "error" || ev.type === "turn.failed") {
           const msg = ev.message || ev.error?.message || ev.error || JSON.stringify(ev);
           errors.push(String(msg));
-          events.push({ type: ev.type, summary: String(msg), timestamp: new Date().toISOString() });
+          pushBoundedEvent(events, {
+            type: ev.type,
+            summary: String(msg),
+            timestamp: new Date().toISOString(),
+          });
         }
 
         const item = ev.item;
@@ -396,7 +390,7 @@ export const codexBackend = {
               item.tool_name ||
               (Array.isArray(item.changes) ? `${item.changes.length} file changes` : "") ||
               itemType;
-            events.push({
+            pushBoundedEvent(events, {
               type: `${ev.type}:${itemType}`,
               summary: String(summary).slice(0, 200),
               timestamp: new Date().toISOString(),

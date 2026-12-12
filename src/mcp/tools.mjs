@@ -209,6 +209,7 @@ export function buildToolDefinitions() {
             oneOf: [{ type: "integer" }, { type: "string" }],
             description: "Optional context window override (e.g. 500000 or '500k').",
           },
+          agent_profile: { type: "string" },
           permission_mode: { type: "string", enum: permEnum },
           cwd: { type: "string" },
           worktree: { type: "boolean" },
@@ -217,6 +218,7 @@ export function buildToolDefinitions() {
           output_schema: { type: "object" },
           timeout_ms: { type: "integer" },
           wait_timeout_ms: { type: "integer", default: 120000 },
+          max_output_chars: { type: "integer" },
           include_events: { type: "boolean", default: false },
           include_turns: { type: "boolean", default: false },
         },
@@ -411,6 +413,7 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         const res = await store.waitForMany(args.agent_ids || [], {
           mode: args.mode || "all",
           timeout_ms: args.timeout_ms ?? config.defaultWaitTimeoutMs ?? 120000,
+          signal: ctx?.signal,
         });
         const compact = Boolean(args.compact);
         return {
@@ -500,11 +503,11 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
       }
 
       case "fanout_agents": {
-        return orchestrator.fanoutAgents(args);
+        return orchestrator.fanoutAgents({ ...args, signal: ctx?.signal });
       }
 
       case "code_review": {
-        return orchestrator.codeReview(args);
+        return orchestrator.codeReview({ ...args, signal: ctx?.signal });
       }
 
       default:

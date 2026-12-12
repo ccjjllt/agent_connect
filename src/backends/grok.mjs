@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
 import {
+  appendRollingTail,
   parseContextWindow,
   parseTomlSections,
 } from "../utils/text.mjs";
@@ -11,7 +12,12 @@ import {
   createTempFile,
   filterModels,
   normalizePermissionMode,
+  pushBoundedEvent,
 } from "./base.mjs";
+
+const CACHE_TTL_MS = 60_000;
+const versionCache = new Map();
+let cliModelsCache = { ts: 0, binPath: null, homeDir: null, info: null };
 
 const CAPABILITIES = {
   modelSelection: true,
@@ -32,9 +38,9 @@ function getGrokHome() {
     : path.join(os.homedir(), ".grok");
 }
 
-function readGrokConfig() {
+function readGrokConfig(homeDir = getGrokHome()) {
   try {
-    const p = path.join(getGrokHome(), "config.toml");
+    const p = path.join(homeDir, "config.toml");
     if (!fs.existsSync(p)) return { defaultModel: null, defaultReasoningEffort: null };
     const parsed = parseTomlSections(fs.readFileSync(p, "utf8"));
     return {
@@ -155,8 +161,8 @@ function createGrokConfigOverlay(realGrokHome, targetModel, tokens) {
   return overlayDir;
 }
 
-function readGrokModelsCache() {
-  const cachePath = path.join(getGrokHome(), "models_cache.json");
+function readGrokModelsCache(homeDir = getGrokHome()) {
+  const cachePath = path.join(homeDir, "models_cache.json");
   if (!fs.existsSync(cachePath)) return { models: [], defaultModel: null };
   try {
     const raw = JSON.parse(fs.readFileSync(cachePath, "utf8"));
@@ -236,6 +242,29 @@ function mergeGrokModels(cacheModels, cliModels) {
   return Array.from(byId.values());
 }
 
+async function fetchGrokCliModels(binPath, refresh = false) {
+  const homeDir = getGrokHome();
+  const now = Date.now();
+  if (
+    !refresh &&
+    cliModelsCache.info &&
+    cliModelsCache.binPath === binPath &&
+    cliModelsCache.homeDir === homeDir &&
+    now - cliModelsCache.ts < CACHE_TTL_MS
+  ) {
+    return cliModelsCache.info;
+  }
+  const modRes = await execFileQuick(binPath, ["models"], {
+    env: buildChildEnv(),
+    timeoutMs: 8000,
+  });
+  const info = parseGrokModelsCliOutput(`${modRes.stdout || ""}\n${modRes.stderr || ""}`);
+  if (modRes.ok || !info.unauthenticated) {
+    cliModelsCache = { ts: now, binPath, homeDir, info };
+  }
+  return info;
+}
+
 export const grokBackend = {
   id: "grok",
   displayName: "Grok CLI",
@@ -252,19 +281,21 @@ export const grokBackend = {
     const binPath = this.resolveBin(config);
     const grokCfg = readGrokConfig();
     const cached = readGrokModelsCache();
-    let version = null;
+    let version = binPath ? versionCache.get(binPath) || null : null;
     let cliInfo = { defaultModel: null, models: [], unauthenticated: false };
 
     if (binPath) {
-      const [verRes, modRes] = await Promise.all([
-        execFileQuick(binPath, ["--version"], { env: buildChildEnv(), timeoutMs: 5000 }),
-        execFileQuick(binPath, ["models"], { env: buildChildEnv(), timeoutMs: 8000 }),
+      const [verRes, modInfo] = await Promise.all([
+        version
+          ? Promise.resolve({ ok: true, stdout: version })
+          : execFileQuick(binPath, ["--version"], { env: buildChildEnv(), timeoutMs: 5000 }),
+        fetchGrokCliModels(binPath, false),
       ]);
       if (verRes.ok) {
         version = verRes.stdout.trim() || null;
+        if (version) versionCache.set(binPath, version);
       }
-      const combinedModOut = `${modRes.stdout || ""}\n${modRes.stderr || ""}`;
-      cliInfo = parseGrokModelsCliOutput(combinedModOut);
+      cliInfo = modInfo;
     }
 
     const mergedModels = mergeGrokModels(cached.models, cliInfo.models);
@@ -301,11 +332,7 @@ export const grokBackend = {
     const cached = readGrokModelsCache();
     let cliInfo = { defaultModel: null, models: [], unauthenticated: false };
     if (binPath) {
-      const modRes = await execFileQuick(binPath, ["models"], {
-        env: buildChildEnv(),
-        timeoutMs: 8000,
-      });
-      cliInfo = parseGrokModelsCliOutput(`${modRes.stdout || ""}\n${modRes.stderr || ""}`);
+      cliInfo = await fetchGrokCliModels(binPath, Boolean(opts.refresh));
     }
     const merged = mergeGrokModels(cached.models, cliInfo.models);
     return {
@@ -366,14 +393,14 @@ export const grokBackend = {
     const extraEnv = { ...(req.env || {}) };
     const contextTokens = parseContextWindow(req.context_window);
     if (contextTokens) {
-      const grokCfg = readGrokConfig();
-      const cached = readGrokModelsCache();
-      const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
-      const targetModel =
-        model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
       const realGrokHome = extraEnv.GROK_HOME
         ? path.resolve(extraEnv.GROK_HOME)
         : getGrokHome();
+      const grokCfg = readGrokConfig(realGrokHome);
+      const cached = readGrokModelsCache(realGrokHome);
+      const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
+      const targetModel =
+        model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
       const overlayDir = createGrokConfigOverlay(realGrokHome, targetModel, contextTokens);
       cleanupPaths.push(overlayDir);
       extraEnv.GROK_HOME = overlayDir;
@@ -471,12 +498,6 @@ export const grokBackend = {
     let liveTextPreview = "";
     let liveReasoningPreview = "";
 
-    function appendLive(current, delta, maxLen = 4096) {
-      if (!delta) return current;
-      const next = current + delta;
-      return next.length <= maxLen ? next : next.slice(next.length - maxLen);
-    }
-
     return {
       feedLine(line) {
         const trimmed = line.trim();
@@ -501,18 +522,25 @@ export const grokBackend = {
 
         if (ev.type === "text" && typeof ev.data === "string") {
           textChunks.push(ev.data);
-          liveTextPreview = appendLive(liveTextPreview, ev.data);
+          liveTextPreview = appendRollingTail(liveTextPreview, ev.data, 4096);
           return;
         }
 
         if (ev.type === "thought" && typeof ev.data === "string") {
           thoughtChunks.push(ev.data);
-          liveReasoningPreview = appendLive(liveReasoningPreview, ev.data);
-          events.push({
-            type: "thought",
-            summary: ev.data.slice(0, 180),
-            timestamp: new Date().toISOString(),
-          });
+          liveReasoningPreview = appendRollingTail(liveReasoningPreview, ev.data, 4096);
+          const nowIso = new Date().toISOString();
+          const lastEv = events.length > 0 ? events[events.length - 1] : null;
+          if (lastEv && lastEv.type === "thought") {
+            lastEv.summary = appendRollingTail(lastEv.summary, ev.data, 180);
+            lastEv.timestamp = nowIso;
+          } else {
+            pushBoundedEvent(events, {
+              type: "thought",
+              summary: ev.data.slice(0, 180),
+              timestamp: nowIso,
+            });
+          }
           return;
         }
 
@@ -526,21 +554,25 @@ export const grokBackend = {
         if (ev.type === "error" || ev.error) {
           const msg = ev.message || ev.error?.message || ev.error || JSON.stringify(ev);
           errors.push(String(msg));
-          events.push({ type: "error", summary: String(msg), timestamp: new Date().toISOString() });
+          pushBoundedEvent(events, {
+            type: "error",
+            summary: String(msg),
+            timestamp: new Date().toISOString(),
+          });
           return;
         }
 
         // Single JSON object fallback (`{ text, stopReason, sessionId, requestId }`)
         if (typeof ev.text === "string") {
           textChunks.push(ev.text);
-          liveTextPreview = appendLive(liveTextPreview, ev.text);
+          liveTextPreview = appendRollingTail(liveTextPreview, ev.text, 4096);
           if (ev.stopReason) stopReason = ev.stopReason;
           if (ev.requestId) requestId = ev.requestId;
           return;
         }
 
         if (ev.type) {
-          events.push({
+          pushBoundedEvent(events, {
             type: ev.type,
             summary: String(ev.tool || ev.name || ev.data || ev.type).slice(0, 180),
             timestamp: new Date().toISOString(),

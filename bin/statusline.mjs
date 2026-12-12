@@ -105,6 +105,10 @@ function readStdinQuick(maxWaitMs = 80) {
   });
 }
 
+function parseTs(v) {
+  return typeof v === "number" ? v : Date.parse(v || 0);
+}
+
 function isPidAlive(pid) {
   if (!pid || typeof pid !== "number" || pid <= 0) return false;
   try {
@@ -232,7 +236,7 @@ function formatAgentLine(agent, nowMs, termWidth) {
 
   let timingMs = agent.duration_ms;
   if (agent.status === "running" || agent.status === "queued") {
-    const refTs = Date.parse(agent.started_at || agent.created_at || 0);
+    const refTs = parseTs(agent.started_at || agent.created_at);
     if (Number.isFinite(refTs)) timingMs = Math.max(0, nowMs - refTs);
   }
   const timingStr = formatDuration(timingMs);
@@ -329,7 +333,7 @@ async function main() {
         active.push(agent);
       }
     } else {
-      const finTs = Date.parse(agent.finished_at || agent.created_at || 0);
+      const finTs = parseTs(agent.finished_at || agent.created_at);
       if (Number.isFinite(finTs) && nowMs - finTs <= recentWindowMs) {
         recent.push(agent);
       }

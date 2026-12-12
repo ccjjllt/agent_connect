@@ -13,6 +13,7 @@ export function execFileQuick(
     let stderr = "";
     let settled = false;
     let timer = null;
+    let killTimer = null;
 
     let child;
     try {
@@ -36,6 +37,7 @@ export function execFileQuick(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolve(result);
     };
 
@@ -46,13 +48,14 @@ export function execFileQuick(
         } catch {
           // ignore
         }
-        setTimeout(() => {
+        killTimer = setTimeout(() => {
           try {
             child.kill("SIGKILL");
           } catch {
             // ignore
           }
-        }, 1500).unref();
+        }, 1500);
+        killTimer.unref();
         finish({
           ok: false,
           code: null,
@@ -94,6 +97,9 @@ export function execFileQuick(
       });
     });
 
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child closes stdin early
+    });
     if (input !== undefined && input !== null) {
       child.stdin.write(input);
     }

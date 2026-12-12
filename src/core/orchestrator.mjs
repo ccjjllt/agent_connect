@@ -108,6 +108,7 @@ export function createOrchestrator({ runner, store, config }) {
     const waitRes = await store.waitForMany(launchedIds, {
       mode: "all",
       timeout_ms: waitTimeoutMs,
+      signal: req.signal,
     });
 
     const compact = Boolean(req.compact);
@@ -284,6 +285,7 @@ export function createOrchestrator({ runner, store, config }) {
       concurrency: req.concurrency || config.maxConcurrency || 4,
       wait: true,
       wait_timeout_ms: req.wait_timeout_ms,
+      signal: req.signal,
     });
 
     return {

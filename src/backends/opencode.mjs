@@ -3,11 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
+import { appendRollingTail } from "../utils/text.mjs";
 import {
   composePromptWithRole,
   createTempFile,
   filterModels,
   normalizePermissionMode,
+  pushBoundedEvent,
 } from "./base.mjs";
 
 const CAPABILITIES = {
@@ -23,6 +25,7 @@ const CAPABILITIES = {
 };
 
 const CACHE_TTL_MS = 60_000;
+const versionCache = new Map();
 let modelsCache = { ts: 0, models: [] };
 let agentsCache = { ts: 0, agents: [] };
 let debugConfigCache = { ts: 0, metaByModel: new Map() };
@@ -177,17 +180,20 @@ export const opencodeBackend = {
 
   async detect(config) {
     const binPath = this.resolveBin(config);
-    let version = null;
+    let version = binPath ? versionCache.get(binPath) || null : null;
     let models = [];
     let agents = [];
     if (binPath) {
       const [verRes, modelList, agentList] = await Promise.all([
-        execFileQuick(binPath, ["--version"], { env: buildChildEnv(), timeoutMs: 5000 }),
+        version
+          ? Promise.resolve({ ok: true, stdout: version })
+          : execFileQuick(binPath, ["--version"], { env: buildChildEnv(), timeoutMs: 5000 }),
         fetchOpencodeModels(binPath, false),
         fetchOpencodeAgents(binPath, false),
       ]);
       if (verRes.ok) {
         version = verRes.stdout.trim() || null;
+        if (version) versionCache.set(binPath, version);
       }
       models = modelList;
       agents = agentList;
@@ -371,12 +377,6 @@ export const opencodeBackend = {
       );
     }
 
-    function appendLive(current, delta, maxLen = 4096) {
-      if (!delta) return current;
-      const next = current + delta;
-      return next.length <= maxLen ? next : next.slice(next.length - maxLen);
-    }
-
     function pushText(txt, isSnapshot = false) {
       if (!txt || typeof txt !== "string") return;
       if (isSnapshot) {
@@ -387,12 +387,12 @@ export const opencodeBackend = {
         const prev = textChunks[textChunks.length - 1];
         if (!/\s$/.test(prev) && !/^\s/.test(txt)) {
           textChunks.push("\n\n");
-          liveTextPreview = appendLive(liveTextPreview, "\n\n");
+          liveTextPreview = appendRollingTail(liveTextPreview, "\n\n", 4096);
         }
       }
       lastPushKind = isSnapshot ? "snapshot" : "delta";
       textChunks.push(txt);
-      liveTextPreview = appendLive(liveTextPreview, txt);
+      liveTextPreview = appendRollingTail(liveTextPreview, txt, 4096);
     }
 
     return {
@@ -422,7 +422,11 @@ export const opencodeBackend = {
               ? ev.error
               : ev.error?.message || ev.message || JSON.stringify(ev);
           errors.push(String(msg));
-          events.push({ type: "error", summary: String(msg), timestamp: new Date().toISOString() });
+          pushBoundedEvent(events, {
+            type: "error",
+            summary: String(msg),
+            timestamp: new Date().toISOString(),
+          });
           return;
         }
 
@@ -443,14 +447,14 @@ export const opencodeBackend = {
           const r = ev.delta || part?.text || ev.text || ev.data;
           if (typeof r === "string" && r) {
             reasoningChunks.push(r);
-            liveReasoningPreview = appendLive(liveReasoningPreview, r);
+            liveReasoningPreview = appendRollingTail(liveReasoningPreview, r, 4096);
           }
           return;
         }
 
         if (type === "tool_use" || part?.type === "tool") {
           const toolName = part?.tool || ev.tool || part?.name || "tool";
-          events.push({
+          pushBoundedEvent(events, {
             type: "tool_use",
             summary: String(toolName),
             timestamp: new Date().toISOString(),

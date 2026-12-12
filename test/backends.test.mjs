@@ -413,6 +413,44 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
       fs.readFileSync(path.join(fakeGrokHome, "config.toml"), "utf8"),
       '[models]\ndefault = "grok-4.7"\ndefault_reasoning_effort = "xhigh"\n'
     );
+
+    // 3. Coalesced streaming thought events in grok output parser
+    const thoughtParser = grokBackend.createOutputParser();
+    thoughtParser.feedLine(JSON.stringify({ type: "thought", data: "Step 1. " }));
+    thoughtParser.feedLine(JSON.stringify({ type: "thought", data: "Step 2." }));
+    thoughtParser.feedLine(JSON.stringify({ type: "text", data: "Done" }));
+    const thoughtParsed = thoughtParser.finalize({ exitCode: 0 });
+    assert.equal(thoughtParsed.reasoning, "Step 1. Step 2.");
+    assert.equal(thoughtParsed.events.filter((e) => e.type === "thought").length, 1);
+    assert.match(thoughtParsed.events[0].summary, /Step 1\. Step 2\./);
+
+    // 4. Custom env GROK_HOME config.toml default model is honored without req.model
+    const customGrokHome = fs.mkdtempSync(path.join(os.tmpdir(), "ac-grokhome-custom-"));
+    try {
+      fs.writeFileSync(
+        path.join(customGrokHome, "config.toml"),
+        '[models]\ndefault = "grok-custom-test"\n',
+        "utf8"
+      );
+      const invCustomOverlay = await grokBackend.buildInvocation(
+        {
+          cwd,
+          prompt: "Resolve custom GROK_HOME model",
+          context_window: "500k",
+          env: { GROK_HOME: customGrokHome },
+        },
+        { config }
+      );
+      const customOverlayToml = fs.readFileSync(
+        path.join(invCustomOverlay.env.GROK_HOME, "config.toml"),
+        "utf8"
+      );
+      assert.match(customOverlayToml, /\[model\."grok-custom-test"\]\ncontext_window = 500000/);
+      cleanupPaths(invCustomOverlay.cleanupPaths);
+    } finally {
+      cleanupPaths([customGrokHome]);
+    }
+
     cleanupPaths([fakeGrokHome]);
   } finally {
     cleanupPaths([fake.dir, cwd]);

@@ -101,3 +101,10 @@ export function isImageFile(filePath) {
   const ext = path.extname(String(filePath)).toLowerCase();
   return [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"].includes(ext);
 }
+
+export function pushBoundedEvent(events, entry, max = 300) {
+  events.push(entry);
+  if (events.length > max) {
+    events.splice(0, events.length - max);
+  }
+}

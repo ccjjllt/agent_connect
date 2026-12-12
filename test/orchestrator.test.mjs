@@ -565,3 +565,106 @@ test("code_review captures staged, unstaged, and untracked files and disables na
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("store scopes active counts, handles AbortSignal + duplicate IDs in waitForMany, and runner updates host_pid + agent_profile on resume", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-store-resume-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const sessionStateDir = path.join(tmpDir, "sessions");
+  const storePath = path.join(tmpDir, "agents.json");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const scriptPath = writeFakeAgentScript(tmpDir);
+  const foreignAlivePid = process.ppid > 1 ? process.ppid : process.pid + 100000;
+
+  // Seed disk store with one foreign-host running agent and one historical completed agent
+  fs.writeFileSync(
+    storePath,
+    JSON.stringify({
+      version: 1,
+      agents: [
+        {
+          agent_id: "ag_foreign_run",
+          name: "foreign-run",
+          backend: "codex",
+          model: "codex-default",
+          cwd: repoDir,
+          status: "running",
+          host_pid: foreignAlivePid,
+          created_at: new Date().toISOString(),
+          turns: [],
+        },
+        {
+          agent_id: "ag_hist_done",
+          name: "hist-done",
+          backend: "opencode",
+          model: "opencode-default",
+          agent_profile: "build",
+          session_id: "sess_opencode_hist",
+          cwd: repoDir,
+          status: "completed",
+          host_pid: foreignAlivePid,
+          created_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+          turns: [],
+        },
+      ],
+    })
+  );
+
+  try {
+    const baseOpencode = createMockBackend("opencode", scriptPath, sessionStateDir);
+    const seenResumes = [];
+    const spyingOpencode = {
+      ...baseOpencode,
+      async buildInvocation(req, ctx) {
+        seenResumes.push({
+          session_id: req.session_id,
+          agent_profile: req.agent_profile,
+        });
+        return baseOpencode.buildInvocation(req, ctx);
+      },
+    };
+
+    const registry = createRegistry([
+      createMockBackend("codex", scriptPath, sessionStateDir),
+      spyingOpencode,
+    ]);
+    const ctx = createBridgeContext({ cwd: repoDir, registry, storePath });
+
+    // 1. Foreign running record does not inflate own-process runningCount
+    assert.equal(ctx.store.runningCount, 0);
+
+    // 2. waitForMany(mode="any") deduplicates IDs and aborts cleanly via AbortSignal
+    const slowSpawn = await ctx.runner.spawnAgent({
+      backend: "codex",
+      cwd: repoDir,
+      prompt: "SLEEP_SLOW abort waitForMany",
+    });
+    assert.equal(ctx.store.runningCount, 1);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort("stop wait"), 30);
+    const abortWait = await ctx.store.waitForMany(
+      [slowSpawn.agent_id, slowSpawn.agent_id],
+      { mode: "any", timeout_ms: 10000, signal: ac.signal }
+    );
+    assert.equal(abortWait.timed_out, false);
+    assert.equal(abortWait.completed.length, 0);
+    assert.equal(abortWait.pending.length, 1);
+    await ctx.store.waitForOne(slowSpawn.agent_id, 5000);
+    assert.equal(ctx.store.runningCount, 0);
+
+    // 3. Resuming historical foreign-PID agent updates host_pid to process.pid and applies agent_profile
+    const resumed = await ctx.runner.sendToAgent({
+      agent_id: "ag_hist_done",
+      agent_profile: "plan",
+      prompt: "Continue with plan profile",
+    });
+    assert.equal(resumed.status, "completed");
+    assert.equal(ctx.store.get("ag_hist_done").host_pid, process.pid);
+    assert.equal(resumed.agent_profile, "plan");
+    assert.equal(seenResumes[0].agent_profile, "plan");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

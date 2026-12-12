@@ -156,7 +156,7 @@ export function createMcpServer({
             content: [
               {
                 type: "text",
-                text: JSON.stringify(result, null, 2),
+                text: JSON.stringify(result),
               },
             ],
             isError: false,
@@ -167,14 +167,10 @@ export function createMcpServer({
             content: [
               {
                 type: "text",
-                text: JSON.stringify(
-                  {
-                    error: err.message || String(err),
-                    tool: toolName,
-                  },
-                  null,
-                  2
-                ),
+                text: JSON.stringify({
+                  error: err.message || String(err),
+                  tool: toolName,
+                }),
               },
             ],
             isError: true,
