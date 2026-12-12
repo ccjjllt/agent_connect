@@ -388,7 +388,17 @@ async function main() {
 
   if (!sub || sub === "serve") {
     const ctx = createBridgeContext();
-    ctx.startMcpServer();
+    const serverHandle = ctx.startMcpServer();
+    const shutdown = () => {
+      try {
+        serverHandle.stop();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
     return;
   }
 

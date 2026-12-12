@@ -183,6 +183,11 @@ export const codexBackend = {
       if (model) args.push("-c", `model=${JSON.stringify(model)}`);
       if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
       if (contextTokens) args.push("-c", `model_context_window=${contextTokens}`);
+      const hasScopeFlag =
+        (req.reviewScope === "base" && Boolean(req.base_branch)) ||
+        (req.reviewScope === "commit" && Boolean(req.commit_sha)) ||
+        !req.reviewScope ||
+        req.reviewScope === "uncommitted";
       if (req.reviewScope === "base" && req.base_branch) {
         args.push("--base", req.base_branch);
       } else if (req.reviewScope === "commit" && req.commit_sha) {
@@ -192,10 +197,12 @@ export const codexBackend = {
       }
       if (req.title) args.push("--title", req.title);
       if (Array.isArray(req.extra_args)) args.push(...req.extra_args);
-      const composedPrompt = composePromptWithRole(req.prompt, {
-        role: req.role,
-        system_prompt: req.system_prompt,
-      }).trim();
+      const composedPrompt = !hasScopeFlag
+        ? composePromptWithRole(req.prompt, {
+            role: req.role,
+            system_prompt: req.system_prompt,
+          }).trim()
+        : "";
       if (composedPrompt) {
         args.push("-");
       }
@@ -326,6 +333,7 @@ export const codexBackend = {
     const rawNonJsonLines = [];
     const errors = [];
     let usage = null;
+    let liveReasoningPreview = "";
 
     return {
       feedLine(line) {
@@ -374,6 +382,9 @@ export const codexBackend = {
             const rtxt = item.text ?? extractTextFromContent(item.summary || item.content);
             if (rtxt && ev.type === "item.completed") {
               reasoningParts.push(rtxt);
+              if (liveReasoningPreview.length < 4096) {
+                liveReasoningPreview = (liveReasoningPreview ? `${liveReasoningPreview}\n\n${rtxt}` : rtxt).slice(0, 4096);
+              }
             }
           } else if (
             ev.type === "item.completed" ||
@@ -403,14 +414,14 @@ export const codexBackend = {
       },
 
       getLiveText() {
-        if (agentMessages.length > 0) return agentMessages[agentMessages.length - 1];
         if (lastAgentText) return lastAgentText;
-        if (rawNonJsonLines.length > 0) return rawNonJsonLines.join("\n").trim();
+        if (agentMessages.length > 0) return agentMessages[agentMessages.length - 1];
+        if (rawNonJsonLines.length > 0) return rawNonJsonLines.slice(-40).join("\n").trim();
         return "";
       },
 
       getLiveReasoning() {
-        return reasoningParts.join("\n\n").trim();
+        return liveReasoningPreview;
       },
 
       finalize({ stdout = "", stderr = "", exitCode, outputFileText = "" } = {}) {

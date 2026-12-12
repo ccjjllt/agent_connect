@@ -331,54 +331,6 @@ export function buildToolDefinitions() {
       },
     },
     {
-      name: "collaborate",
-      description:
-        "Orchestrate multi-agent collaboration across CLIs and models using 'pipeline' (sequential handoffs), 'review_loop' (iterative author-reviewer cycles with session resume), or 'debate' (parallel proposals -> cross-critique -> optional synthesis).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          mode: {
-            type: "string",
-            enum: ["pipeline", "review_loop", "debate"],
-          },
-          cwd: { type: "string" },
-          context_window: {
-            oneOf: [{ type: "integer" }, { type: "string" }],
-            description: "Optional default context_window for participating stages/agents.",
-          },
-          timeout_ms: { type: "integer" },
-          // pipeline
-          input: { type: "string", description: "Initial input ({{input}} / {{prev}}) for pipeline mode." },
-          stages: {
-            type: "array",
-            description: "Ordered stages for pipeline mode.",
-            items: { type: "object" },
-          },
-          continue_on_error: { type: "boolean", default: false },
-          // review_loop
-          task: { type: "string", description: "Task description for review_loop mode." },
-          criteria: { type: "string", description: "Acceptance criteria for reviewer." },
-          author: { type: "object", description: "Author agent spec { backend, model, worktree, ... }." },
-          reviewer: { type: "object", description: "Reviewer agent spec { backend, model, ... }." },
-          max_rounds: { type: "integer", default: 2 },
-          // debate
-          topic: { type: "string", description: "Topic or architecture question for debate mode." },
-          participants: {
-            type: "array",
-            description: "Panelists [{ name, backend, model, reasoning_effort, role }].",
-            items: { type: "object" },
-          },
-          rounds: { type: "integer", default: 2 },
-          synthesizer: {
-            type: "object",
-            description: "Optional final synthesizer agent spec { backend, model, role }.",
-          },
-          concurrency: { type: "integer", default: 4 },
-        },
-        required: ["mode"],
-      },
-    },
-    {
       name: "code_review",
       description:
         "Run a strict read-only single- or multi-model code review on uncommitted changes, a branch diff, or a commit.",
@@ -421,7 +373,7 @@ export function buildToolDefinitions() {
 }
 
 export function createToolDispatcher({ registry, store, runner, orchestrator, config }) {
-  return async function dispatchTool(name, args = {}) {
+  return async function dispatchTool(name, args = {}, ctx = {}) {
     switch (name) {
       case "list_backends": {
         const backends = await registry.listBackends(config);
@@ -444,7 +396,7 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
       }
 
       case "run_agent": {
-        return runner.runAgent(args);
+        return runner.runAgent({ ...args, signal: ctx?.signal });
       }
 
       case "spawn_agent": {
@@ -452,7 +404,7 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
       }
 
       case "send_to_agent": {
-        return runner.sendToAgent(args);
+        return runner.sendToAgent({ ...args, signal: ctx?.signal });
       }
 
       case "wait_agents": {
@@ -549,10 +501,6 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
 
       case "fanout_agents": {
         return orchestrator.fanoutAgents(args);
-      }
-
-      case "collaborate": {
-        return orchestrator.collaborate(args);
       }
 
       case "code_review": {

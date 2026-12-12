@@ -131,7 +131,9 @@ function createGrokConfigOverlay(realGrokHome, targetModel, tokens) {
   const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-connect-grokhome-"));
   let baseToml = "";
 
-  if (realGrokHome && fs.existsSync(realGrokHome)) {
+  if (realGrokHome) {
+    fs.mkdirSync(realGrokHome, { recursive: true });
+    fs.mkdirSync(path.join(realGrokHome, "sessions"), { recursive: true });
     for (const entry of fs.readdirSync(realGrokHome)) {
       if (entry === "config.toml" || entry.endsWith(".lock")) continue;
       const src = path.join(realGrokHome, entry);
@@ -365,7 +367,10 @@ export const grokBackend = {
     const contextTokens = parseContextWindow(req.context_window);
     if (contextTokens) {
       const grokCfg = readGrokConfig();
-      const targetModel = model || grokCfg.defaultModel || "grok-4.7";
+      const cached = readGrokModelsCache();
+      const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
+      const targetModel =
+        model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
       const realGrokHome = extraEnv.GROK_HOME
         ? path.resolve(extraEnv.GROK_HOME)
         : getGrokHome();
@@ -463,6 +468,14 @@ export const grokBackend = {
     const errors = [];
     let sawJsonEvent = false;
     let usage = null;
+    let liveTextPreview = "";
+    let liveReasoningPreview = "";
+
+    function appendLive(current, delta, maxLen = 4096) {
+      if (!delta) return current;
+      const next = current + delta;
+      return next.length <= maxLen ? next : next.slice(next.length - maxLen);
+    }
 
     return {
       feedLine(line) {
@@ -488,11 +501,13 @@ export const grokBackend = {
 
         if (ev.type === "text" && typeof ev.data === "string") {
           textChunks.push(ev.data);
+          liveTextPreview = appendLive(liveTextPreview, ev.data);
           return;
         }
 
         if (ev.type === "thought" && typeof ev.data === "string") {
           thoughtChunks.push(ev.data);
+          liveReasoningPreview = appendLive(liveReasoningPreview, ev.data);
           events.push({
             type: "thought",
             summary: ev.data.slice(0, 180),
@@ -518,6 +533,7 @@ export const grokBackend = {
         // Single JSON object fallback (`{ text, stopReason, sessionId, requestId }`)
         if (typeof ev.text === "string") {
           textChunks.push(ev.text);
+          liveTextPreview = appendLive(liveTextPreview, ev.text);
           if (ev.stopReason) stopReason = ev.stopReason;
           if (ev.requestId) requestId = ev.requestId;
           return;
@@ -541,11 +557,11 @@ export const grokBackend = {
       },
 
       getLiveText() {
-        return textChunks.join("").trim();
+        return liveTextPreview.trim();
       },
 
       getLiveReasoning() {
-        return thoughtChunks.join("").trim();
+        return liveReasoningPreview.trim();
       },
 
       finalize({ stdout = "", stderr = "", exitCode } = {}) {

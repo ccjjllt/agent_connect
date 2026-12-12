@@ -72,7 +72,7 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     // 4. tools/list
     const toolsList = await sendRpc(3, "tools/list", {});
     const toolNames = toolsList.result.tools.map((t) => t.name);
-    assert.equal(toolNames.length, 11);
+    assert.equal(toolNames.length, 10);
     for (const expected of [
       "list_backends",
       "list_models",
@@ -83,7 +83,6 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
       "get_agent",
       "manage_agents",
       "fanout_agents",
-      "collaborate",
       "code_review",
     ]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
@@ -92,9 +91,12 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     assert.ok(runTool.inputSchema.properties.context_window);
     assert.ok(runTool.inputSchema.properties.wait_timeout_ms);
 
-    // 5. resources/list & resources/read
+    // 5. resources/list, resources/templates/list & resources/read
     const resList = await sendRpc(4, "resources/list", {});
     assert.equal(resList.result.resources.length, 2);
+    const tmplList = await sendRpc(14, "resources/templates/list", {});
+    const tmplUris = tmplList.result.resourceTemplates.map((t) => t.uriTemplate);
+    assert.deepEqual(tmplUris, ["bridge://agents/{agent_id}"]);
 
     const statusRes = await sendRpc(5, "resources/read", { uri: "bridge://status" });
     const statusJson = JSON.parse(statusRes.result.contents[0].text);

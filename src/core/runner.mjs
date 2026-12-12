@@ -8,14 +8,12 @@ import { createWorktree, getWorktreeDiff, removeWorktree } from "./worktree.mjs"
 
 export function createRunner({ registry, store, config }) {
   const activeProcesses = new Map(); // agent_id -> { child, cancel }
+  const activeSessions = new Set(); // "<backend>:<session_id>" guard for concurrent resume
 
   function registerProcessHandlers() {
-    const cleanup = () => {
+    process.once("beforeExit", () => {
       cleanupAllRunning();
-    };
-    process.once("SIGINT", cleanup);
-    process.once("SIGTERM", cleanup);
-    process.once("beforeExit", cleanup);
+    });
   }
   registerProcessHandlers();
 
@@ -115,6 +113,7 @@ export function createRunner({ registry, store, config }) {
         child = spawn(inv.bin, inv.args, {
           cwd: inv.cwd,
           env: inv.env,
+          detached: process.platform !== "win32",
           stdio: ["pipe", "pipe", "pipe"],
         });
       } catch (err) {
@@ -130,20 +129,28 @@ export function createRunner({ registry, store, config }) {
         return;
       }
 
-      const cancel = (reason = "Cancelled by caller") => {
-        if (settled) return;
-        cancelledReason = reason;
+      const signalTree = (sig) => {
         try {
-          child.kill("SIGTERM");
+          if (process.platform !== "win32" && child.pid) {
+            process.kill(-child.pid, sig);
+            return;
+          }
+        } catch {
+          // fallback to direct child signal
+        }
+        try {
+          child.kill(sig);
         } catch {
           // ignore
         }
+      };
+
+      const cancel = (reason = "Cancelled by caller") => {
+        if (settled) return;
+        cancelledReason = reason;
+        signalTree("SIGTERM");
         killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
+          signalTree("SIGKILL");
         }, 4000);
         killTimer.unref();
       };
@@ -246,7 +253,11 @@ export function createRunner({ registry, store, config }) {
         } else if (code !== 0) {
           status = "failed";
           errorMsg = errorMsg || stderrTail.trim() || `Process exited with code ${code}`;
+        } else if (parsed.error) {
+          status = "failed";
         }
+
+        const artifactPath = store.saveArtifact?.(record.agent_id, parsed.text || "") || null;
 
         let gitSummary = record.git_summary || null;
         if (record.worktree?.path) {
@@ -281,6 +292,7 @@ export function createRunner({ registry, store, config }) {
           exit_code: code,
           child_pid: null,
           output_text: parsed.text || "",
+          artifact_path: artifactPath || record.artifact_path || null,
           reasoning_summary: parsed.reasoning || "",
           usage: parsed.usage || record.usage,
           error: errorMsg,
@@ -301,6 +313,9 @@ export function createRunner({ registry, store, config }) {
         finalizeProcess(code, null);
       });
 
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child closes stdin early
+      });
       if (inv.stdinText !== null && inv.stdinText !== undefined) {
         child.stdin.write(inv.stdinText);
       }
@@ -387,9 +402,25 @@ export function createRunner({ registry, store, config }) {
         ? Number(req.wait_timeout_ms)
         : config.defaultWaitTimeoutMs ?? 120000;
 
-    const current = await store.waitForOne(record.agent_id, waitTimeoutMs);
-    const stillActive = current.status === "running" || current.status === "queued";
-    return formatWaitResult(current, req, stillActive);
+    let abortHandler = null;
+    if (req.signal) {
+      if (req.signal.aborted) {
+        cancelAgent(record.agent_id, "Request aborted");
+      } else {
+        abortHandler = () => cancelAgent(record.agent_id, "Request aborted");
+        req.signal.addEventListener("abort", abortHandler, { once: true });
+      }
+    }
+
+    try {
+      const current = await store.waitForOne(record.agent_id, waitTimeoutMs);
+      const stillActive = current.status === "running" || current.status === "queued";
+      return formatWaitResult(current, req, stillActive);
+    } finally {
+      if (req.signal && abortHandler) {
+        req.signal.removeEventListener("abort", abortHandler);
+      }
+    }
   }
 
   async function spawnAgent(req) {
@@ -511,48 +542,62 @@ export function createRunner({ registry, store, config }) {
         ? parseContextWindow(req.context_window)
         : sourceRecord?.context_window ?? null;
     const isFork = Boolean(req.fork);
+    const sessionKey = `${backendId}:${sessionId}`;
+    if (!isFork && activeSessions.has(sessionKey)) {
+      throw new Error(
+        `Session ${sessionKey} already has an active turn in progress. Wait for completion or use fork: true.`
+      );
+    }
+    if (!isFork) {
+      activeSessions.add(sessionKey);
+    }
+
     let targetRecord;
+    try {
+      if (isFork || !sourceRecord) {
+        let worktree = null;
+        if (req.worktree) {
+          worktree = await createWorktree(cwd, req.name || sourceRecord?.name || backendId);
+        } else if (!isFork && sourceRecord?.worktree) {
+          worktree = sourceRecord.worktree;
+        }
 
-    if (isFork || !sourceRecord) {
-      let worktree = null;
-      if (req.worktree) {
-        worktree = await createWorktree(cwd, req.name || sourceRecord?.name || backendId);
-      } else if (!isFork && sourceRecord?.worktree) {
-        worktree = sourceRecord.worktree;
+        targetRecord = store.createRecord({
+          name: req.name || (sourceRecord ? `${sourceRecord.name}-fork` : undefined),
+          role: req.role || sourceRecord?.role,
+          tags: req.tags || sourceRecord?.tags || [],
+          backend: backendId,
+          model: req.model || sourceRecord?.model || null,
+          reasoning_effort: req.reasoning_effort || sourceRecord?.reasoning_effort || null,
+          context_window: nextContextWindow,
+          agent_profile: req.agent_profile || sourceRecord?.agent_profile || null,
+          permission_mode: normalizePermissionMode(
+            req.permission_mode || sourceRecord?.permission_mode,
+            config.defaultPermissionMode || "auto_approve"
+          ),
+          cwd,
+          worktree,
+          session_id: isFork ? null : sessionId,
+          status: "running",
+        });
+      } else {
+        targetRecord = store.update(sourceRecord.agent_id, {
+          status: "running",
+          started_at: new Date().toISOString(),
+          finished_at: null,
+          error: null,
+          model: req.model || sourceRecord.model,
+          reasoning_effort: req.reasoning_effort || sourceRecord.reasoning_effort,
+          context_window: nextContextWindow,
+          permission_mode: normalizePermissionMode(
+            req.permission_mode || sourceRecord.permission_mode,
+            config.defaultPermissionMode || "auto_approve"
+          ),
+        });
       }
-
-      targetRecord = store.createRecord({
-        name: req.name || (sourceRecord ? `${sourceRecord.name}-fork` : undefined),
-        role: req.role || sourceRecord?.role,
-        tags: req.tags || sourceRecord?.tags || [],
-        backend: backendId,
-        model: req.model || sourceRecord?.model || null,
-        reasoning_effort: req.reasoning_effort || sourceRecord?.reasoning_effort || null,
-        context_window: nextContextWindow,
-        agent_profile: req.agent_profile || sourceRecord?.agent_profile || null,
-        permission_mode: normalizePermissionMode(
-          req.permission_mode || sourceRecord?.permission_mode,
-          config.defaultPermissionMode || "auto_approve"
-        ),
-        cwd,
-        worktree,
-        session_id: isFork ? null : sessionId,
-        status: "running",
-      });
-    } else {
-      targetRecord = store.update(sourceRecord.agent_id, {
-        status: "running",
-        started_at: new Date().toISOString(),
-        finished_at: null,
-        error: null,
-        model: req.model || sourceRecord.model,
-        reasoning_effort: req.reasoning_effort || sourceRecord.reasoning_effort,
-        context_window: nextContextWindow,
-        permission_mode: normalizePermissionMode(
-          req.permission_mode || sourceRecord.permission_mode,
-          config.defaultPermissionMode || "auto_approve"
-        ),
-      });
+    } catch (err) {
+      if (!isFork) activeSessions.delete(sessionKey);
+      throw err;
     }
 
     const turnReq = {
@@ -563,7 +608,9 @@ export function createRunner({ registry, store, config }) {
       context_window: nextContextWindow,
     };
 
-    const execPromise = executeTurn(targetRecord, turnReq, { isResume: true });
+    const execPromise = executeTurn(targetRecord, turnReq, { isResume: true }).finally(() => {
+      if (!isFork) activeSessions.delete(sessionKey);
+    });
     execPromise.catch(() => {});
 
     if (req.wait === false) {
@@ -583,9 +630,26 @@ export function createRunner({ registry, store, config }) {
       req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
         ? Number(req.wait_timeout_ms)
         : config.defaultWaitTimeoutMs ?? 120000;
-    const current = await store.waitForOne(targetRecord.agent_id, waitTimeoutMs);
-    const stillActive = current.status === "running" || current.status === "queued";
-    return formatWaitResult(current, req, stillActive);
+
+    let abortHandler = null;
+    if (req.signal) {
+      if (req.signal.aborted) {
+        cancelAgent(targetRecord.agent_id, "Request aborted");
+      } else {
+        abortHandler = () => cancelAgent(targetRecord.agent_id, "Request aborted");
+        req.signal.addEventListener("abort", abortHandler, { once: true });
+      }
+    }
+
+    try {
+      const current = await store.waitForOne(targetRecord.agent_id, waitTimeoutMs);
+      const stillActive = current.status === "running" || current.status === "queued";
+      return formatWaitResult(current, req, stillActive);
+    } finally {
+      if (req.signal && abortHandler) {
+        req.signal.removeEventListener("abort", abortHandler);
+      }
+    }
   }
 
   function cancelAgent(agentId, reason = "Cancelled by user") {
@@ -631,6 +695,9 @@ export function createRunner({ registry, store, config }) {
     const rec = store.get(agentId);
     if (!rec) {
       throw new Error(`Agent not found: ${agentId}`);
+    }
+    if (rec.status === "running" || rec.status === "queued") {
+      throw new Error(`Cannot clean up worktree while agent ${agentId} is ${rec.status}.`);
     }
     if (!rec.worktree?.path) {
       return { agent_id: agentId, cleaned: false, note: "Agent does not have a worktree" };

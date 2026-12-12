@@ -271,12 +271,16 @@ export const opencodeBackend = {
       args.push("--model", modelSpec);
     }
 
-    if (req.agent_profile) {
-      args.push("--agent", req.agent_profile);
-    } else if (perm === "read_only") {
-      args.push("--agent", "plan");
-    } else {
-      args.push("--agent", "build");
+    let agentProfile = req.agent_profile;
+    if (perm === "read_only") {
+      if (!agentProfile || agentProfile === "build" || agentProfile === "general") {
+        agentProfile = "plan";
+      }
+    } else if (!agentProfile) {
+      agentProfile = "build";
+    }
+    if (agentProfile) {
+      args.push("--agent", agentProfile);
     }
 
     // Prevent interactive permission prompts from stalling headless runs
@@ -351,6 +355,8 @@ export const opencodeBackend = {
     let sawJsonEvent = false;
     let usage = null;
     let cost = null;
+    let liveTextPreview = "";
+    let liveReasoningPreview = "";
 
     function extractSessionId(ev) {
       return (
@@ -365,6 +371,12 @@ export const opencodeBackend = {
       );
     }
 
+    function appendLive(current, delta, maxLen = 4096) {
+      if (!delta) return current;
+      const next = current + delta;
+      return next.length <= maxLen ? next : next.slice(next.length - maxLen);
+    }
+
     function pushText(txt, isSnapshot = false) {
       if (!txt || typeof txt !== "string") return;
       if (isSnapshot) {
@@ -375,10 +387,12 @@ export const opencodeBackend = {
         const prev = textChunks[textChunks.length - 1];
         if (!/\s$/.test(prev) && !/^\s/.test(txt)) {
           textChunks.push("\n\n");
+          liveTextPreview = appendLive(liveTextPreview, "\n\n");
         }
       }
       lastPushKind = isSnapshot ? "snapshot" : "delta";
       textChunks.push(txt);
+      liveTextPreview = appendLive(liveTextPreview, txt);
     }
 
     return {
@@ -427,7 +441,10 @@ export const opencodeBackend = {
 
         if (type === "reasoning" || part?.type === "reasoning") {
           const r = ev.delta || part?.text || ev.text || ev.data;
-          if (typeof r === "string" && r) reasoningChunks.push(r);
+          if (typeof r === "string" && r) {
+            reasoningChunks.push(r);
+            liveReasoningPreview = appendLive(liveReasoningPreview, r);
+          }
           return;
         }
 
@@ -472,11 +489,11 @@ export const opencodeBackend = {
       },
 
       getLiveText() {
-        return textChunks.join("").trim();
+        return liveTextPreview.trim();
       },
 
       getLiveReasoning() {
-        return reasoningChunks.join("").trim();
+        return liveReasoningPreview.trim();
       },
 
       finalize({ stdout = "", stderr = "", exitCode } = {}) {

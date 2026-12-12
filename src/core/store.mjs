@@ -16,10 +16,25 @@ export function createAgentStore({
   emitter.setMaxListeners(100);
 
   const agents = new Map();
+  const deletedIds = new Set();
   const runtimeControls = new Map(); // agent_id -> { cancelFn, parser, child }
-  const livePath = path.join(path.dirname(storePath), "live.json");
+  const baseDir = path.dirname(storePath);
+  const liveDir = path.join(baseDir, "live");
+  const artifactsDir = path.join(baseDir, "artifacts");
+  const ownerPid = Number(process.env.AGENT_CONNECT_OWNER_PID || process.ppid) || process.pid;
+  const livePath = path.join(liveDir, `${ownerPid}.json`);
   let lastLiveWriteMs = 0;
   let liveWriteTimer = null;
+
+  function isPidAlive(pid) {
+    if (!pid || typeof pid !== "number" || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM";
+    }
+  }
 
   function buildLiveEntry(rec) {
     const lastEvent =
@@ -35,7 +50,9 @@ export function createAgentStore({
       reasoning_effort: rec.reasoning_effort,
       context_window: rec.context_window ?? null,
       permission_mode: rec.permission_mode,
+      cwd: rec.cwd,
       status: rec.status,
+      owner_pid: ownerPid,
       host_pid: rec.host_pid ?? process.pid,
       child_pid: rec.child_pid ?? null,
       started_at: rec.started_at,
@@ -51,16 +68,33 @@ export function createAgentStore({
     };
   }
 
+  function pruneStaleLiveFiles() {
+    try {
+      if (!fs.existsSync(liveDir)) return;
+      for (const name of fs.readdirSync(liveDir)) {
+        const match = name.match(/^(\d+)\.json$/);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        if (pid && pid !== ownerPid && !isPidAlive(pid)) {
+          fs.rmSync(path.join(liveDir, name), { force: true });
+        }
+      }
+    } catch {
+      // ignore stale prune failures
+    }
+  }
+
   function writeLiveSnapshotNow() {
     try {
-      const dir = path.dirname(livePath);
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(liveDir, { recursive: true });
       const now = Date.now();
       const recentWindowMs = 600_000; // keep finished items for 10 minutes
       const active = [];
       const recentFinished = [];
 
       for (const rec of agents.values()) {
+        // Strictly isolate per-bridge-process live snapshots so sessions never bleed into each other
+        if (rec.host_pid !== process.pid) continue;
         if (!isTerminalStatus(rec.status)) {
           active.push(rec);
         } else {
@@ -79,6 +113,8 @@ export function createAgentStore({
       const snapshotAgents = [...active, ...recentFinished.slice(0, 6)].map(buildLiveEntry);
       const payload = {
         version: 1,
+        owner_pid: ownerPid,
+        host_pid: process.pid,
         updated_at: new Date().toISOString(),
         agents: snapshotAgents,
       };
@@ -86,6 +122,7 @@ export function createAgentStore({
       fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
       fs.renameSync(tmpPath, livePath);
       lastLiveWriteMs = Date.now();
+      pruneStaleLiveFiles();
     } catch {
       // Best-effort live snapshot
     }
@@ -125,7 +162,7 @@ export function createAgentStore({
       const list = Array.isArray(raw?.agents) ? raw.agents : [];
       for (const item of list) {
         if (!item || !item.agent_id) continue;
-        if (!isTerminalStatus(item.status)) {
+        if (!isTerminalStatus(item.status) && !isPidAlive(item.host_pid)) {
           item.status = "interrupted";
           item.error = item.error || "Previous bridge process exited while agent was active";
           item.finished_at = item.finished_at || new Date().toISOString();
@@ -137,20 +174,56 @@ export function createAgentStore({
     }
   }
 
+  function pickNewerRecord(memRec, diskRec) {
+    if (memRec.host_pid === process.pid) return memRec;
+    if (diskRec.host_pid !== memRec.host_pid && !isTerminalStatus(diskRec.status) && isPidAlive(diskRec.host_pid)) {
+      return diskRec;
+    }
+    const memTurns = Array.isArray(memRec.turns) ? memRec.turns.length : 0;
+    const diskTurns = Array.isArray(diskRec.turns) ? diskRec.turns.length : 0;
+    if (diskTurns > memTurns) return diskRec;
+    if (memTurns > diskTurns) return memRec;
+    const memTs = String(memRec.finished_at || memRec.started_at || memRec.created_at || "");
+    const diskTs = String(diskRec.finished_at || diskRec.started_at || diskRec.created_at || "");
+    return diskTs > memTs ? diskRec : memRec;
+  }
+
   function persistToDisk() {
     try {
       const dir = path.dirname(storePath);
       fs.mkdirSync(dir, { recursive: true });
 
-      // Prune oldest non-running entries if over limit
-      if (agents.size > maxStoredAgents) {
-        const sorted = Array.from(agents.values()).sort((a, b) =>
+      const merged = new Map();
+      if (fs.existsSync(storePath)) {
+        try {
+          const raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
+          const diskList = Array.isArray(raw?.agents) ? raw.agents : [];
+          for (const d of diskList) {
+            if (!d || !d.agent_id || deletedIds.has(d.agent_id)) continue;
+            merged.set(d.agent_id, d);
+          }
+        } catch {
+          // ignore unreadable disk store during merge
+        }
+      }
+
+      for (const [id, memRec] of agents.entries()) {
+        if (deletedIds.has(id)) continue;
+        const diskRec = merged.get(id);
+        merged.set(id, diskRec ? pickNewerRecord(memRec, diskRec) : memRec);
+      }
+
+      // Prune oldest terminal entries if over limit
+      if (merged.size > maxStoredAgents) {
+        const sorted = Array.from(merged.values()).sort((a, b) =>
           String(a.created_at).localeCompare(String(b.created_at))
         );
         for (const item of sorted) {
-          if (agents.size <= maxStoredAgents) break;
+          if (merged.size <= maxStoredAgents) break;
           if (isTerminalStatus(item.status)) {
+            merged.delete(item.agent_id);
             agents.delete(item.agent_id);
+            fs.rmSync(path.join(artifactsDir, `${item.agent_id}.md`), { force: true });
           }
         }
       }
@@ -158,13 +231,27 @@ export function createAgentStore({
       const payload = {
         version: 1,
         updated_at: new Date().toISOString(),
-        agents: Array.from(agents.values()),
+        agents: Array.from(merged.values()),
       };
       const tmpPath = `${storePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
       fs.renameSync(tmpPath, storePath);
     } catch {
       // Best-effort persistence
+    }
+  }
+
+  function saveArtifact(agentId, text) {
+    if (!agentId || typeof text !== "string" || !text.trim()) return null;
+    try {
+      fs.mkdirSync(artifactsDir, { recursive: true });
+      const filePath = path.join(artifactsDir, `${agentId}.md`);
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, text, "utf8");
+      fs.renameSync(tmpPath, filePath);
+      return filePath;
+    } catch {
+      return null;
     }
   }
 
@@ -198,6 +285,7 @@ export function createAgentStore({
       duration_ms: null,
       exit_code: null,
       output_text: "",
+      artifact_path: fields.artifact_path || null,
       reasoning_summary: "",
       usage: null,
       error: null,
@@ -285,8 +373,10 @@ export function createAgentStore({
   function remove(agentId) {
     const rec = agents.get(agentId);
     if (!rec) return false;
+    deletedIds.add(agentId);
     runtimeControls.delete(agentId);
     agents.delete(agentId);
+    fs.rmSync(path.join(artifactsDir, `${agentId}.md`), { force: true });
     persistToDisk();
     persistLiveSnapshot({ immediate: true });
     return true;
@@ -302,7 +392,9 @@ export function createAgentStore({
         const ts = Date.parse(rec.finished_at || rec.created_at || 0);
         if (now - ts < maxAgeMs) continue;
       }
+      deletedIds.add(id);
       agents.delete(id);
+      fs.rmSync(path.join(artifactsDir, `${id}.md`), { force: true });
       removed += 1;
     }
     if (removed > 0) {
@@ -442,6 +534,7 @@ export function createAgentStore({
       elapsed_ms: elapsedMs,
       exit_code: rec.exit_code,
       last_event: lastEvent,
+      artifact_path: rec.artifact_path || null,
       output_text: truncateText(rec.output_text || "", maxOutputChars),
       reasoning_summary: rec.reasoning_summary
         ? truncateText(rec.reasoning_summary, 4000)
@@ -467,6 +560,7 @@ export function createAgentStore({
     update,
     appendEvent,
     notifyLiveUpdate,
+    saveArtifact,
     saveNow,
     setControl,
     getControl,

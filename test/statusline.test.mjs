@@ -14,10 +14,10 @@ function stripAnsi(str) {
   return String(str).replace(/\x1b\[[0-9;]*m/g, "");
 }
 
-function runStatusline({ homeDir, stdinPayload }) {
+function runStatusline({ homeDir, stdinPayload, env = {} }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [STATUSLINE_PATH], {
-      env: { ...process.env, AGENT_CONNECT_HOME: homeDir },
+      env: { ...process.env, AGENT_CONNECT_HOME: homeDir, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -137,6 +137,92 @@ test("statusline renders running, queued, and recent agents while dropping stale
     for (const line of stripAnsi(narrow.stdout).trimEnd().split("\n")) {
       assert.equal(line.length <= 72, true, `Line exceeded width 72 (${line.length}): ${line}`);
     }
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("statusline isolates live snapshots per AGENT_CONNECT_OWNER_PID even for identical cwd", async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-sl-iso-"));
+  const sharedCwd = "/tmp/shared-workspace";
+  try {
+    const liveDir = path.join(homeDir, "live");
+    fs.mkdirSync(liveDir, { recursive: true });
+    const now = Date.now();
+    fs.writeFileSync(
+      path.join(liveDir, "11111.json"),
+      JSON.stringify({
+        owner_pid: 11111,
+        updated_at: now,
+        counts: { running: 1, queued: 0, total: 1 },
+        agents: [
+          {
+            agent_id: "ag_sess_a",
+            backend: "codex",
+            model: "gpt-6.2-sol",
+            reasoning_effort: "xhigh",
+            role: "session-a-worker",
+            status: "running",
+            host_pid: process.pid,
+            cwd: sharedCwd,
+            started_at: now - 4000,
+            updated_at: now,
+            last_event: "Running session A",
+          },
+        ],
+      })
+    );
+    fs.writeFileSync(
+      path.join(liveDir, "22222.json"),
+      JSON.stringify({
+        owner_pid: 22222,
+        updated_at: now,
+        counts: { running: 1, queued: 0, total: 1 },
+        agents: [
+          {
+            agent_id: "ag_sess_b",
+            backend: "opencode",
+            model: "opencode-go/muse-ember-1.1-free",
+            reasoning_effort: "max",
+            role: "session-b-worker",
+            status: "running",
+            host_pid: process.pid,
+            cwd: sharedCwd,
+            started_at: now - 3000,
+            updated_at: now,
+            last_event: "Running session B",
+          },
+        ],
+      })
+    );
+
+    const outA = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 120, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "11111" },
+    });
+    assert.equal(outA.code, 0);
+    const plainA = stripAnsi(outA.stdout);
+    assert.match(plainA, /session-a-worker/);
+    assert.doesNotMatch(plainA, /session-b-worker/);
+
+    const outB = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 120, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "22222" },
+    });
+    assert.equal(outB.code, 0);
+    const plainB = stripAnsi(outB.stdout);
+    assert.match(plainB, /session-b-worker/);
+    assert.doesNotMatch(plainB, /session-a-worker/);
+
+    const outUnknown = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 120, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "33333" },
+    });
+    assert.equal(outUnknown.code, 0);
+    assert.equal(outUnknown.stdout, "");
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
   }

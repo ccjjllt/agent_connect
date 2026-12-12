@@ -15,7 +15,7 @@ const SERVER_INSTRUCTIONS = [
   "2) Use run_agent for single tasks, or spawn_agent + wait_agents for parallel subagent delegation.",
   "3) Set worktree: true when running parallel agents that modify files so each edits in an isolated git worktree.",
   "4) Use send_to_agent to continue or fork an agent session across turns.",
-  "5) Use fanout_agents, collaborate (pipeline / review_loop / debate), and code_review for multi-model orchestration.",
+  "5) Use fanout_agents for parallel multi-model runs and code_review for read-only diff reviews; coordinate any multi-agent workflow naturally via spawn_agent, wait_agents, send_to_agent, and get_agent.",
 ].join("\n");
 
 export function createMcpServer({
@@ -72,7 +72,13 @@ export function createMcpServer({
     if (method === "notifications/cancelled") {
       const targetId = params?.requestId;
       if (targetId !== undefined && inFlightRequests.has(targetId)) {
-        inFlightRequests.get(targetId).cancelled = true;
+        const reqState = inFlightRequests.get(targetId);
+        reqState.cancelled = true;
+        try {
+          reqState.controller.abort(params?.reason || "Cancelled by client");
+        } catch {
+          // ignore
+        }
       }
       return;
     }
@@ -81,7 +87,7 @@ export function createMcpServer({
       return;
     }
 
-    const reqState = { cancelled: false };
+    const reqState = { cancelled: false, controller: new AbortController() };
     inFlightRequests.set(id, reqState);
 
     try {
@@ -142,7 +148,9 @@ export function createMcpServer({
           progressTimer.unref();
         }
         try {
-          const result = await dispatchTool(toolName, toolArgs);
+          const result = await dispatchTool(toolName, toolArgs, {
+            signal: reqState.controller.signal,
+          });
           if (reqState.cancelled) return;
           sendResult(id, {
             content: [

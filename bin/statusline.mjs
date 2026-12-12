@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,11 +17,49 @@ const ANSI = {
   gray: "\x1b[90m",
 };
 
-function getLiveJsonPath() {
-  const home = process.env.AGENT_CONNECT_HOME
+function getAgentConnectHome() {
+  return process.env.AGENT_CONNECT_HOME
     ? path.resolve(process.env.AGENT_CONNECT_HOME)
     : path.join(os.homedir(), ".agent-connect");
-  return path.join(home, "live.json");
+}
+
+function findSessionLiveFile(homeDir) {
+  const liveDir = path.join(homeDir, "live");
+  if (process.env.AGENT_CONNECT_OWNER_PID) {
+    const explicit = path.join(liveDir, `${process.env.AGENT_CONNECT_OWNER_PID}.json`);
+    return { path: fs.existsSync(explicit) ? explicit : null, isLegacy: false };
+  }
+
+  if (fs.existsSync(liveDir)) {
+    const direct = path.join(liveDir, `${process.ppid}.json`);
+    if (fs.existsSync(direct)) {
+      return { path: direct, isLegacy: false };
+    }
+    if (process.platform !== "win32") {
+      let pid = process.ppid;
+      for (let depth = 0; depth < 4 && pid > 1; depth += 1) {
+        try {
+          const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
+            encoding: "utf8",
+            timeout: 200,
+          }).trim();
+          const parent = Number(out);
+          if (!parent || parent <= 1 || parent === pid) break;
+          const candidate = path.join(liveDir, `${parent}.json`);
+          if (fs.existsSync(candidate)) {
+            return { path: candidate, isLegacy: false };
+          }
+          pid = parent;
+        } catch {
+          break;
+        }
+      }
+    }
+    return { path: null, isLegacy: false };
+  }
+
+  const legacy = path.join(homeDir, "live.json");
+  return { path: fs.existsSync(legacy) ? legacy : null, isLegacy: true };
 }
 
 function readStdinQuick(maxWaitMs = 80) {
@@ -235,20 +274,23 @@ function formatAgentLine(agent, nowMs, termWidth) {
 async function main() {
   const rawStdin = await readStdinQuick(80);
   let termWidth = Number(process.env.COLUMNS || 100);
+  let workspaceDir = null;
   if (rawStdin.trim()) {
     try {
       const payload = JSON.parse(rawStdin.trim());
       if (typeof payload?.terminal_width === "number" && payload.terminal_width > 0) {
         termWidth = payload.terminal_width;
       }
+      workspaceDir = payload?.workspace?.current_dir || payload?.cwd || null;
     } catch {
       // ignore invalid stdin payload
     }
   }
   termWidth = Math.max(40, Math.min(240, Math.floor(termWidth)));
 
-  const liveFile = getLiveJsonPath();
-  if (!fs.existsSync(liveFile)) {
+  const homeDir = getAgentConnectHome();
+  const { path: liveFile, isLegacy } = findSessionLiveFile(homeDir);
+  if (!liveFile) {
     return;
   }
 
@@ -259,7 +301,15 @@ async function main() {
     return;
   }
 
-  const entries = Array.isArray(data?.agents) ? data.agents : [];
+  let entries = Array.isArray(data?.agents) ? data.agents : [];
+  if (isLegacy && workspaceDir && entries.length > 0) {
+    const normWs = path.resolve(workspaceDir);
+    entries = entries.filter((a) => {
+      if (!a?.cwd) return false;
+      const normCwd = path.resolve(a.cwd);
+      return normCwd === normWs || normCwd.startsWith(normWs + path.sep);
+    });
+  }
   if (entries.length === 0) return;
 
   const nowMs = Date.now();

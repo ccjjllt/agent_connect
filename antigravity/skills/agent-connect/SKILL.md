@@ -1,52 +1,34 @@
 ---
 name: agent-connect
 description: >-
-  Orchestrate codex-cli, opencode, and grok-cli as multi-agent subagents through the
-  agent-connect MCP server with free model selection, context window sizing (e.g. 500k),
-  session continuity, git worktree isolation, bounded parallel fanout, pipelines, review
-  loops, debates, and code reviews.
+  Orchestrate codex-cli, opencode, and grok-cli as Antigravity-style multi-agent subagents
+  through the agent-connect MCP server with free model selection, context window sizing
+  (e.g. 500k), session continuity, git worktree isolation, parallel fanout, and code reviews.
 ---
 
 # Agent Connect Multi-Agent Orchestration Guide
 
-Use the `agent-connect` MCP tools whenever delegating tasks to external terminal coding agents (`codex`, `opencode`, `grok`), comparing models across providers, or running multi-agent engineering workflows.
+Use the `agent-connect` MCP tools whenever delegating tasks to external terminal agents (`codex`, `opencode`, `grok`), running multiple models in parallel, or collaborating naturally across agents like Antigravity's built-in subagents—without rigid presets or domain limits.
 
 ## Live Status Display Below Antigravity Dialog Box
 
 Agent Connect integrates with Antigravity CLI in **two complementary ways**:
 
-1. **Automatic Live Status Line (`stack_with_default: true`)**:
-   - Every `run_agent`, `spawn_agent`, `send_to_agent`, `fanout_agents`, `collaborate`, and `code_review` call writes throttled live telemetry to `~/.agent-connect/live.json`.
-   - `bin/statusline.mjs` automatically renders running, queued, and recently finished calls (backend, model, reasoning effort, context window, elapsed time, worktree badge, and live tool/command event) directly beneath Antigravity's input box while preserving Antigravity's built-in status indicators.
+1. **Per-Session Stacked Live Status Line (`stack_with_default: true`)**:
+   - Each bridge process writes its own session-scoped snapshot (`~/.agent-connect/live/<ownerPid>.json`), so parallel Antigravity sessions stay cleanly isolated.
+   - `bin/statusline.mjs` automatically renders running, queued, and recently finished calls (backend, model, reasoning effort, context window, elapsed time, worktree badge, and live tool/command event) directly beneath your active session's prompt box.
 2. **Native Antigravity Subagent Cards (`invoke_subagent`)**:
-   - When the user wants an external coding agent rendered directly inside Antigravity's native **Active Tasks** bar and `/agents` inspector panel, launch the corresponding wrapper subagent via `invoke_subagent`:
-     - `TypeName: "codex-agent"`
-     - `TypeName: "opencode-agent"`
-     - `TypeName: "grok-agent"`
-   - Pass the exact `model`, `reasoning_effort`, `context_window`, `permission_mode`, `cwd`, and `worktree` parameters in the subagent's prompt. For maximum speed and minimum overhead, you can also call `spawn_agent` / `fanout_agents` / `collaborate` directly via MCP (still visible live in the stacked status line).
+   - Launch `codex-agent`, `opencode-agent`, or `grok-agent` via `invoke_subagent` whenever you want native Active Tasks cards and `/agents` inspector entries alongside the status line.
 
-## Core Workflow
+## Natural Antigravity-Style Workflow
 
 1. **Discover Backends & Models First**:
-   - Call `list_backends` to verify which CLIs (`codex`, `opencode`, `grok`) are installed and authenticated.
-   - Call `list_models` (with `query` or `provider` filters) to pick exact model IDs, supported `reasoning_effort` levels (e.g. `xhigh`, `max`), and `context_window` options (e.g. `500000` or `"500k"` for Codex & Grok 4.7).
-
-2. **Single vs. Background Subagents (Safe Under MCP Timeouts)**:
-   - Use `run_agent` for a single focused task. Heavy models (`xhigh` / `max`) that run past `wait_timeout_ms` (default `120000` ms) automatically return `still_running: true` instead of hitting a 3-minute MCP RPC timeout—collect them afterwards with `wait_agents` or `get_agent`.
-   - Use `spawn_agent` to launch multiple agents in parallel, then call `wait_agents` (`mode: "all"` or `"any"`) and `get_agent` to gather outputs without polling.
-
-3. **Isolate Parallel Writers with `worktree: true`**:
-   - Whenever 2+ agents may modify code in parallel, set `worktree: true` (or use `permission_mode: "read_only"` for analyzers/reviewers).
-   - Each worktree agent works on a temporary isolated git branch and automatically reports `git_summary` (`status_short`, `diff_stat`). Clean up finished worktrees via `manage_agents` (`action: "cleanup_worktree"`).
-
-4. **Session Continuity & Model Switching**:
-   - Reuse an agent's context across follow-up turns with `send_to_agent` (`agent_id`, `prompt`).
-   - Set `fork: true` to branch an investigation without altering the original session, and pass `model`, `reasoning_effort`, or `context_window` to switch settings mid-thread.
-
-5. **Rich Multi-Agent Patterns & Compact Coordination**:
-   - **`fanout_agents`**: Run heterogeneous `tasks` in parallel or broadcast one `prompt` across multiple `targets` (respects `concurrency` in both sync and `wait: false` queued async modes, and returns `partial_timeout: true` + `pending_agent_ids` if any agent exceeds `wait_timeout_ms`).
-   - **`collaborate` (`mode: "pipeline"`)**: Sequential handoffs (`{{prev}}`, `{{input}}`, `{{stages.<name>}}`), e.g. Architect -> Implementer -> Test Engineer.
-   - **`collaborate` (`mode: "review_loop"`)**: Iterative Author + Reviewer cycles with automatic session reuse until `VERDICT: APPROVED`.
-   - **`collaborate` (`mode: "debate"`)**: Parallel proposals -> peer cross-critique -> optional synthesizer consensus.
-   - **`code_review`**: Multi-model read-only diff review (`uncommitted`, `base`, or `commit`).
-   - **`manage_agents`**: `list` defaults to `compact: true` to save context tokens; also supports `cancel`, `cancel_all`, `cleanup_worktree`, `remove`, and `prune`.
+   - Call `list_backends` to check CLI readiness and `list_models` (with `query` / `provider`) to choose exact model IDs, `reasoning_effort` (`xhigh`, `max`), and `context_window` (`500k`).
+2. **Full-Autonomy Subagents (`auto_approve` Default & `wait_timeout_ms`)**:
+   - Default `permission_mode` is `auto_approve` (matching Antigravity subagents without blocking on TTY prompts; use `read_only` for audits/reviews).
+   - Long-running `xhigh`/`max` calls exceeding `wait_timeout_ms` (default `120000` ms) return `still_running: true` safely under MCP's 3-minute limit; collect them via `wait_agents` or `get_agent`.
+   - Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`).
+3. **Parallel Work, Cross-Checking & Follow-Ups**:
+   - Use `run_agent` for a single focused delegation, `spawn_agent` + `wait_agents` for flexible parallel subagents, or `fanout_agents` to broadcast prompts or run batches across models with bounded concurrency.
+   - Use `send_to_agent` to follow up, feed peer outputs/artifacts for cross-checking, switch models mid-thread, or set `fork: true` to branch an alternative path.
+   - Set `worktree: true` whenever parallel agents write files, inspect changes with `get_agent` or `code_review`, and clean up via `manage_agents`.

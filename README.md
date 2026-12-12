@@ -12,13 +12,13 @@ Lightweight, zero-dependency MCP server + CLI + Antigravity skill bridging **Ant
 - **Antigravity-Style Multi-Agent Subagents**:
   - Sync (`run_agent`), async background (`spawn_agent` + `wait_agents` + `get_agent`), session continuation/forking (`send_to_agent`), and lifecycle management (`manage_agents` with `compact` list & `cancel_all`).
   - **MCP Timeout Guard (`wait_timeout_ms`)**: Long-running `xhigh`/`max` calls gracefully return `still_running: true` (or `partial_timeout: true` in `fanout_agents`) after `wait_timeout_ms` (default 120s) without losing background progress or hitting 3-minute MCP RPC deadlines.
-- **Live Antigravity UI Visibility (Subagent-Style)**:
-  - **Stacked Live Status Line (`bin/statusline.mjs`)**: Automatically configures `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true`) to render active, queued, and recent `codex` / `opencode` / `grok` subagent calls (model, effort, `500k` context, elapsed time, live tool/command activity) directly beneath Antigravity's dialog box.
+- **Live Antigravity UI Visibility (Per-Session Isolated)**:
+  - **Per-Session Stacked Status Line (`bin/statusline.mjs`)**: Each bridge process writes to `~/.agent-connect/live/<ownerPid>.json`, so concurrent Antigravity sessions only see their own `codex` / `opencode` / `grok` calls beneath their dialog box (never leaking across sessions).
   - **Native Subagent Wrappers (`codex-agent`, `opencode-agent`, `grok-agent`)**: Installed into `~/.gemini/config/agents/` so Antigravity can also launch them via `invoke_subagent` with native Active Tasks bar & `/agents` inspector integration.
+- **Full-Autonomy + Artifact Handoffs**: Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`) for downstream inspection or peer handoff without truncation loss.
 - **Git Worktree Isolation**: Pass `worktree: true` on parallel writing agents so each edits safely in a temporary git worktree with automatic `git_summary` diff reporting.
-- **Rich Orchestration Tools**:
-  - `fanout_agents`: Parallel task execution or multi-model prompt broadcasting.
-  - `collaborate`: `pipeline` (stage handoffs), `review_loop` (author-reviewer iteration until approved), and `debate` (multi-round cross-critique + synthesis).
+- **Parallel Fanout & Code Review**:
+  - `fanout_agents`: Parallel task execution or multi-model prompt broadcasting with bounded concurrency.
   - `code_review`: Single or multi-model read-only review panel over uncommitted changes, branches, or commits.
 
 ## Quick Start
@@ -39,13 +39,13 @@ agy agents
 ## CLI Reference
 
 - `agent-connect serve` (default): Start the MCP stdio server.
-- `agent-connect statusline`: Render the live Antigravity statusLine output from `~/.agent-connect/live.json`.
+- `agent-connect statusline`: Render the live Antigravity statusLine output from per-session `~/.agent-connect/live/<ownerPid>.json`.
 - `agent-connect doctor [--json]`: Check `codex`, `opencode`, `grok`, auth status, and Antigravity integration.
 - `agent-connect models [codex|opencode|grok|all] [--query <q>] [--provider <p>] [--include-hidden] [--refresh]`: List and filter available models.
 - `agent-connect run <backend> --prompt "..." [--model ...] [--effort ...] [--context-window 500k] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]`: Run a single turn directly from terminal.
 - `agent-connect install-agy [--uninstall] [--force-statusline]`: Install or remove MCP server (`agy mcp add`), skill (`~/.gemini/config/skills/agent-connect/SKILL.md`), native subagent wrappers (`~/.gemini/config/agents/*.md`), and stacked `statusLine` (`~/.gemini/antigravity-cli/settings.json`).
 
-## MCP Tools (11)
+## MCP Tools (10)
 
 1. `list_backends` — Check installed CLIs, versions, auth, and capabilities.
 2. `list_models` — Search models & reasoning effort options across all backends.
@@ -56,8 +56,7 @@ agy agents
 7. `get_agent` — Inspect status, output, events, turn history, and git diff.
 8. `manage_agents` — List, cancel, cleanup worktree, remove, or prune agents.
 9. `fanout_agents` — Parallel heterogeneous tasks or broadcast prompt to multiple models.
-10. `collaborate` — Multi-agent `pipeline`, `review_loop`, or `debate`.
-11. `code_review` — Read-only single or multi-model diff review.
+10. `code_review` — Read-only single or multi-model diff review.
 
 ## MCP Resources (3)
 

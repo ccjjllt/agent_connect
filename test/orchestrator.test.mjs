@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createTempFile } from "../src/backends/base.mjs";
 import { createRegistry } from "../src/backends/registry.mjs";
+import { createAgentStore } from "../src/core/store.mjs";
 import { createBridgeContext } from "../src/index.mjs";
 import { createToolDispatcher } from "../src/mcp/tools.mjs";
 import { execFileQuick } from "../src/utils/exec.mjs";
@@ -159,7 +160,7 @@ if (req.prompt.includes("SLEEP_SLOW")) {
   return scriptPath;
 }
 
-test("end-to-end subagent lifecycle, fanout, collaborate (pipeline/review_loop/debate), and code_review", async () => {
+test("end-to-end subagent lifecycle, fanout, and code_review", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-orch-"));
   const repoDir = path.join(tmpDir, "repo");
   const sessionStateDir = path.join(tmpDir, "sessions");
@@ -193,6 +194,9 @@ test("end-to-end subagent lifecycle, fanout, collaborate (pipeline/review_loop/d
     assert.equal(run1.status, "completed");
     assert.ok(run1.session_id.startsWith("sess_codex_"));
     assert.match(run1.output_text, /turn=1/);
+    assert.ok(run1.artifact_path);
+    assert.equal(fs.existsSync(run1.artifact_path), true);
+    assert.match(fs.readFileSync(run1.artifact_path, "utf8"), /turn=1/);
 
     const cont = await ctx.runner.sendToAgent({
       agent_id: run1.agent_id,
@@ -259,50 +263,7 @@ test("end-to-end subagent lifecycle, fanout, collaborate (pipeline/review_loop/d
     assert.equal(fanout.total, 3);
     assert.equal(fanout.succeeded, 3);
 
-    // 4. Pipeline collaboration
-    const pipeline = await ctx.orchestrator.collaborate({
-      mode: "pipeline",
-      cwd: repoDir,
-      input: "Design auth module",
-      stages: [
-        { name: "plan", backend: "grok", prompt: "Plan: {{input}}" },
-        { name: "impl", backend: "codex", prompt: "Implement based on: {{stages.plan}}" },
-      ],
-    });
-    assert.equal(pipeline.status, "completed");
-    assert.equal(pipeline.stages.length, 2);
-    assert.match(pipeline.final_output, /Implement based on:/);
-
-    // 5. Review loop collaboration (Round 1 CHANGES_REQUESTED -> Round 2 APPROVED)
-    const reviewLoop = await ctx.orchestrator.collaborate({
-      mode: "review_loop",
-      cwd: repoDir,
-      task: "Write validator",
-      max_rounds: 3,
-      author: { backend: "codex", model: "codex-pro" },
-      reviewer: { backend: "opencode", model: "opencode-pro" },
-    });
-    assert.equal(reviewLoop.approved, true);
-    assert.equal(reviewLoop.rounds_completed, 2);
-    assert.match(reviewLoop.final_output, /Revised solution/);
-
-    // 6. Debate collaboration (2 rounds + synthesizer)
-    const debate = await ctx.orchestrator.collaborate({
-      mode: "debate",
-      cwd: repoDir,
-      topic: "Monorepo vs Polyrepo",
-      rounds: 2,
-      participants: [
-        { name: "codex-panelist", backend: "codex", model: "codex-pro" },
-        { name: "grok-panelist", backend: "grok", model: "grok-pro" },
-      ],
-      synthesizer: { backend: "opencode", model: "opencode-pro" },
-    });
-    assert.equal(debate.rounds_completed, 2);
-    assert.ok(debate.synthesis);
-    assert.match(debate.final_output, /Monorepo vs Polyrepo/);
-
-    // 7. Multi-reviewer code_review
+    // 4. Multi-reviewer code_review
     const cr = await ctx.orchestrator.codeReview({
       cwd: repoDir,
       scope: "uncommitted",
@@ -427,11 +388,179 @@ test("end-to-end subagent lifecycle, fanout, collaborate (pipeline/review_loop/d
     const doneSlow = await ctx2.store.waitForOne(slowSpawn.agent_id, 5000);
     assert.equal(doneSlow.status, "cancelled");
     assert.equal(doneSlow.child_pid, null);
-    assert.ok(fs.existsSync(path.join(tmpDir, "live.json")));
+    const ownerPid = Number(process.env.AGENT_CONNECT_OWNER_PID || process.ppid) || process.pid;
+    assert.ok(fs.existsSync(path.join(tmpDir, "live", `${ownerPid}.json`)));
     // Even if buildInvocation finished after cancellation, it must never have spawned a child
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(slowBuildSpawned, true);
     assert.equal(ctx2.store.get(slowSpawn.agent_id).child_pid, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runner guards concurrent same-session resume, zero-exit parsed errors, and multi-process store merge", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-guards-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const sessionStateDir = path.join(tmpDir, "sessions");
+  const storePath = path.join(tmpDir, "agents.json");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const scriptPath = writeFakeAgentScript(tmpDir);
+  const zeroExitErrScript = path.join(tmpDir, "zero-exit-err.mjs");
+  fs.writeFileSync(
+    zeroExitErrScript,
+    'console.log(JSON.stringify({ type: "error", message: "API error 402" }));\nprocess.exit(0);\n',
+    "utf8"
+  );
+
+  try {
+    const baseMock = createMockBackend("codex", scriptPath, sessionStateDir);
+    const errMock = {
+      ...createMockBackend("opencode", zeroExitErrScript, sessionStateDir),
+      createOutputParser() {
+        let errorMsg = null;
+        return {
+          feedLine(line) {
+            if (!line.trim()) return;
+            const ev = JSON.parse(line);
+            if (ev.type === "error") errorMsg = ev.message;
+          },
+          getLiveSessionId() {
+            return null;
+          },
+          getLiveEvents() {
+            return [];
+          },
+          finalize() {
+            return {
+              text: "",
+              reasoning: "",
+              sessionId: null,
+              usage: null,
+              stopReason: "Error",
+              error: errorMsg,
+              events: [],
+            };
+          },
+        };
+      },
+    };
+
+    const registry = createRegistry([baseMock, errMock]);
+    const ctx = createBridgeContext({ cwd: repoDir, registry, storePath });
+
+    // 1. Concurrent sendToAgent against same session_id rejects the second caller
+    const initial = await ctx.runner.runAgent({
+      backend: "codex",
+      cwd: repoDir,
+      prompt: "Init session",
+    });
+    assert.equal(initial.status, "completed");
+
+    const [p1, p2] = await Promise.allSettled([
+      ctx.runner.sendToAgent({
+        agent_id: initial.agent_id,
+        prompt: "SLEEP_SLOW concurrent 1",
+        wait: true,
+      }),
+      ctx.runner.sendToAgent({
+        backend: "codex",
+        session_id: initial.session_id,
+        cwd: repoDir,
+        prompt: "SLEEP_SLOW concurrent 2",
+        wait: true,
+      }),
+    ]);
+    const fulfilled = [p1, p2].filter((r) => r.status === "fulfilled");
+    const rejected = [p1, p2].filter((r) => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].reason.message, /already has an active turn/);
+
+    // 2. Zero exit code with parsed.error marks record as failed
+    const zeroErr = await ctx.runner.runAgent({
+      backend: "opencode",
+      cwd: repoDir,
+      prompt: "Trigger zero-exit error",
+    });
+    assert.equal(zeroErr.status, "failed");
+    assert.equal(zeroErr.error, "API error 402");
+
+    // 3. Two separate stores targeting the same storePath merge records without clobbering
+    const sharedStorePath = path.join(tmpDir, "shared-agents.json");
+    const storeA = createAgentStore({ storePath: sharedStorePath });
+    const storeB = createAgentStore({ storePath: sharedStorePath });
+    const recA = storeA.createRecord({ backend: "codex", prompt: "Record A" });
+    const recB = storeB.createRecord({ backend: "opencode", prompt: "Record B" });
+    storeA.update(recA.agent_id, { status: "completed", output_text: "done A" });
+    storeB.update(recB.agent_id, { status: "completed", output_text: "done B" });
+
+    const persisted = JSON.parse(fs.readFileSync(sharedStorePath, "utf8"));
+    const ids = persisted.agents.map((a) => a.agent_id);
+    assert.ok(ids.includes(recA.agent_id));
+    assert.ok(ids.includes(recB.agent_id));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("code_review captures staged, unstaged, and untracked files and disables nativeReview when instructions or focus are given", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-crev-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const sessionStateDir = path.join(tmpDir, "sessions");
+  const storePath = path.join(tmpDir, "agents.json");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  try {
+    await execFileQuick("git", ["init"], { cwd: repoDir });
+    await execFileQuick("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await execFileQuick("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "tracked.js"), "export const a = 1;\n", "utf8");
+    await execFileQuick("git", ["add", "tracked.js"], { cwd: repoDir });
+    await execFileQuick("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    // Create staged, unstaged, and untracked changes
+    fs.writeFileSync(path.join(repoDir, "staged.js"), "export const stagedSecret = 'ok';\n", "utf8");
+    await execFileQuick("git", ["add", "staged.js"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "tracked.js"), "export const a = 2;\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, "untracked.js"), "export const fresh = 3;\n", "utf8");
+
+    const scriptPath = writeFakeAgentScript(tmpDir);
+    const baseMock = createMockBackend("codex", scriptPath, sessionStateDir);
+    const seenReqs = [];
+    const spyingCodexMock = {
+      ...baseMock,
+      async buildInvocation(req, ctx) {
+        seenReqs.push({
+          mode: req.mode,
+          nativeReview: Boolean(req.nativeReview),
+          prompt: req.prompt,
+        });
+        return baseMock.buildInvocation(req, ctx);
+      },
+    };
+
+    const registry = createRegistry([spyingCodexMock]);
+    const ctx = createBridgeContext({ cwd: repoDir, registry, storePath });
+
+    const rev = await ctx.orchestrator.codeReview({
+      cwd: repoDir,
+      scope: "uncommitted",
+      backend: "codex",
+      instructions: "Check security",
+    });
+
+    assert.equal(rev.reviews.length, 1);
+    assert.equal(rev.reviews[0].status, "completed");
+    assert.equal(seenReqs.length, 1);
+    assert.equal(seenReqs[0].mode, "exec");
+    assert.equal(seenReqs[0].nativeReview, false);
+    assert.match(seenReqs[0].prompt, /Check security/);
+    assert.match(seenReqs[0].prompt, /stagedSecret/);
+    assert.match(seenReqs[0].prompt, /export const a = 2;/);
+    assert.match(seenReqs[0].prompt, /untracked\.js/);
+    assert.match(seenReqs[0].prompt, /export const fresh = 3;/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

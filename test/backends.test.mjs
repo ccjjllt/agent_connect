@@ -173,6 +173,8 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.ok(invReview.args.includes("model_context_window=500000"));
     assert.ok(invReview.args.includes("--base"));
     assert.ok(invReview.args.includes("main"));
+    assert.equal(invReview.args.includes("-"), false);
+    assert.equal(invReview.stdinText, null);
     assert.equal(invReview.parserMode, "plain");
     cleanupPaths(invReview.cleanupPaths);
 
@@ -252,6 +254,20 @@ test("opencode buildInvocation & parser handle models, agents, sessions, and JSO
     assert.equal(invDefault.args[invDefault.args.indexOf("--agent") + 1], "build");
     assert.ok(invDefault.args.includes("--auto"));
     cleanupPaths(invDefault.cleanupPaths);
+
+    // read_only overrides explicit writable profiles ("build" / "general") to "plan"
+    const invReadOnlyOverride = await opencodeBackend.buildInvocation(
+      {
+        cwd,
+        prompt: "Inspect safely",
+        permission_mode: "read_only",
+        agent_profile: "build",
+      },
+      { config }
+    );
+    assert.ok(invReadOnlyOverride.args.includes("--agent"));
+    assert.equal(invReadOnlyOverride.args[invReadOnlyOverride.args.indexOf("--agent") + 1], "plan");
+    cleanupPaths(invReadOnlyOverride.cleanupPaths);
 
     const parser = opencodeBackend.createOutputParser();
     parser.feedLine(JSON.stringify({ type: "reasoning", sessionID: "ses_99", delta: "Thinking..." }));
@@ -384,6 +400,8 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     const overlayHome = invOverlay.env.GROK_HOME;
     assert.notEqual(overlayHome, fakeGrokHome);
     assert.equal(fs.lstatSync(path.join(overlayHome, "auth.json")).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(path.join(fakeGrokHome, "sessions")), true);
+    assert.equal(fs.lstatSync(path.join(overlayHome, "sessions")).isSymbolicLink(), true);
     const overlayToml = fs.readFileSync(path.join(overlayHome, "config.toml"), "utf8");
     assert.match(overlayToml, /\[model\."grok-4\.7"\]\ncontext_window = 500000/);
 
