@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileQuick } from "../utils/exec.mjs";
+import { execFileQuick, resolveTimeoutMs } from "../utils/exec.mjs";
 import { isGitRepo, resolveCwd } from "../utils/paths.mjs";
 import { truncateText } from "../utils/text.mjs";
 
@@ -117,14 +117,8 @@ export function createOrchestrator({ runner, store, config }) {
       };
     }
 
-    const rawWait =
-      req.wait_timeout_ms !== undefined &&
-      req.wait_timeout_ms !== null &&
-      req.wait_timeout_ms !== ""
-        ? Number(req.wait_timeout_ms)
-        : NaN;
-    const waitTimeoutMs =
-      Number.isFinite(rawWait) && rawWait >= 0 ? rawWait : config.defaultWaitTimeoutMs ?? 120000;
+    const defaultWaitMs = resolveTimeoutMs(config.defaultWaitTimeoutMs, 120000);
+    const waitTimeoutMs = resolveTimeoutMs(req.wait_timeout_ms, defaultWaitMs);
 
     const cancelPendingBatch = () => {
       for (const id of launchedIds) {
@@ -179,7 +173,7 @@ export function createOrchestrator({ runner, store, config }) {
         pending_count: waitRes.pending.length,
         pending_agent_ids: waitRes.pending.map((p) => p.agent_id),
         results,
-        hint: "Some agents are still running in background (avoided MCP call timeout). Call wait_agents with pending_agent_ids to collect them without losing completed results.",
+        hint: "Some agents are still actively running uninterrupted in the background (no execution timeout cap; returned early only to stay under the MCP RPC deadline). Call wait_agents with pending_agent_ids to continue waiting until completion.",
       };
     }
 
@@ -292,8 +286,9 @@ export function createOrchestrator({ runner, store, config }) {
             },
           ];
 
+    const maxDiffChars = resolveTimeoutMs(req.max_diff_chars, 16000);
     const diffPreview = diffText
-      ? truncateText(diffText, req.max_diff_chars || 16000)
+      ? truncateText(diffText, maxDiffChars)
       : "(no tracked diff)";
 
     const baseInstructions = [
@@ -358,6 +353,7 @@ export function createOrchestrator({ runner, store, config }) {
       diff_stat: statText,
       partial_timeout: Boolean(fanoutRes.partial_timeout),
       pending_agent_ids: fanoutRes.pending_agent_ids || [],
+      ...(fanoutRes.hint ? { hint: fanoutRes.hint } : {}),
       reviews: fanoutRes.results,
     };
   }

@@ -11,7 +11,7 @@ Lightweight, zero-dependency MCP server + CLI + Antigravity skill bridging **Ant
   - `grok` (`grok --prompt-file ... --output-format streaming-json`, `-m`, `--reasoning-effort`, `context_window` e.g. `500k` via isolated `GROK_HOME` overlay, `-r/--fork-session`, `--permission-mode`, `--tools/--disallowed-tools`, `--json-schema`)
 - **Antigravity-Style Multi-Agent Subagents**:
   - Sync (`run_agent`), async background (`spawn_agent` + `wait_agents` + `get_agent`), session continuation/forking (`send_to_agent`), and lifecycle management (`manage_agents` with `compact` list & `cancel_all`).
-  - **MCP Timeout Guard (`wait_timeout_ms`)**: Long-running `xhigh`/`max` calls gracefully return `still_running: true` (or `partial_timeout: true` in `fanout_agents`) after `wait_timeout_ms` (default 120s) without losing background progress or hitting 3-minute MCP RPC deadlines.
+  - **Unlimited Execution + Non-Blocking MCP Wait Slice (`wait_timeout_ms`)**: Execution has **no hard timeout cap by default (`defaultTimeoutMs: 0`)**, letting deep models (`ultra`, `persistent`, `xhigh`, `max`) finish naturally like Antigravity subagents. Long calls gracefully return `still_running: true` (or `partial_timeout: true` in `fanout_agents` / `wait_timed_out: true` in `wait_agents`) after `wait_timeout_ms` (default 120s) without interrupting the running agent or hitting 3-minute MCP RPC deadlines.
 - **Live Antigravity UI Visibility (Per-Session Isolated)**:
   - **Per-Session Stacked Status Line (`bin/statusline.mjs`)**: Each bridge process writes to `~/.agent-connect/live/<ownerPid>.json`, so concurrent Antigravity sessions only see their own `codex` / `opencode` / `grok` calls beneath their dialog box (never leaking across sessions).
   - **Native Subagent Wrappers (`codex-agent`, `opencode-agent`, `grok-agent`)**: Installed into `~/.gemini/config/agents/` so Antigravity can also launch them via `invoke_subagent` with native Active Tasks bar & `/agents` inspector integration.
@@ -42,7 +42,7 @@ agy agents
 - `agent-connect statusline`: Render the live Antigravity statusLine output from per-session `~/.agent-connect/live/<ownerPid>.json`.
 - `agent-connect doctor [--json]`: Check `codex`, `opencode`, `grok`, auth status, and Antigravity integration.
 - `agent-connect models [codex|opencode|grok|all] [--query <q>] [--provider <p>] [--include-hidden] [--refresh]`: List and filter available models.
-- `agent-connect run <backend> --prompt "..." [--model ...] [--effort ...] [--context-window 500k] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]`: Run a single turn directly from terminal.
+- `agent-connect run <backend> --prompt "..." [--model ...] [--effort ...] [--context-window 500k] [--timeout-ms 0] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]`: Run a single turn directly from terminal.
 - `agent-connect install-agy [--uninstall] [--force-statusline]`: Install or remove MCP server (`agy mcp add`), skill (`~/.gemini/config/skills/agent-connect/SKILL.md`), native subagent wrappers (`~/.gemini/config/agents/*.md`), and stacked `statusLine` (`~/.gemini/antigravity-cli/settings.json`).
 
 ## MCP Tools (10)
@@ -70,7 +70,7 @@ Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to overrid
 
 ```json
 {
-  "defaultTimeoutMs": 600000,
+  "defaultTimeoutMs": 0,
   "defaultWaitTimeoutMs": 120000,
   "maxConcurrency": 4,
   "defaultPermissionMode": "auto_approve",

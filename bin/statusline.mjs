@@ -126,9 +126,14 @@ function formatDuration(ms) {
   if (secs < 10) return `${secs.toFixed(1)}s`;
   const totalSec = Math.round(secs);
   if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const rem = totalSec % 60;
-  return `${mins}m${String(rem).padStart(2, "0")}s`;
+  if (totalSec < 3600) {
+    const mins = Math.floor(totalSec / 60);
+    const rem = totalSec % 60;
+    return `${mins}m${String(rem).padStart(2, "0")}s`;
+  }
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  return `${hours}h${String(mins).padStart(2, "0")}m`;
 }
 
 function formatContextShort(tokens) {

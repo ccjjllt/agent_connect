@@ -255,6 +255,33 @@ test("statusline isolates live snapshots per AGENT_CONNECT_OWNER_PID even for id
     const plainUni = stripAnsi(outUni.stdout).trimEnd();
     assert.equal(plainUni.includes("\uFFFD"), false);
     assert.equal(/\uD83D(?![\uDC00-\uDFFF])/.test(plainUni), false);
+
+    // >= 1 hour duration formatting (e.g. 65m -> 1h05m)
+    fs.writeFileSync(
+      path.join(liveDir, "55555.json"),
+      JSON.stringify({
+        owner_pid: 55555,
+        updated_at: now,
+        agents: [
+          {
+            agent_id: "ag_long",
+            backend: "codex",
+            model: "gpt-6.3-astra",
+            status: "running",
+            host_pid: process.pid,
+            cwd: sharedCwd,
+            started_at: now - 3_900_000,
+          },
+        ],
+      })
+    );
+    const outLong = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 120, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "55555" },
+    });
+    assert.equal(outLong.code, 0);
+    assert.match(stripAnsi(outLong.stdout), /1h05m/);
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
   }

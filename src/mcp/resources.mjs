@@ -43,6 +43,8 @@ export function createResourceReader({ registry, store, config }) {
                 queued_agents: store.queuedCount,
                 stored_agents: store.totalCount,
                 default_permission_mode: config.defaultPermissionMode,
+                default_timeout_ms: config.defaultTimeoutMs,
+                default_wait_timeout_ms: config.defaultWaitTimeoutMs,
                 max_concurrency: config.maxConcurrency,
                 backends,
               },

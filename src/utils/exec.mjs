@@ -1,5 +1,55 @@
 import { spawn } from "node:child_process";
 
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Resolve a non-negative numeric timeout/limit without treating 0 as falsy.
+ */
+export function resolveTimeoutMs(val, fallback) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Schedule an unref'd timeout safely even when delayMs exceeds Node's 32-bit
+ * signed integer timer limit (~24.85 days). Returns a cancellation function.
+ */
+export function scheduleLongTimeout(fn, delayMs) {
+  if (!Number.isFinite(delayMs) || delayMs <= 0) {
+    return () => {};
+  }
+  let timer = null;
+  let cancelled = false;
+  const deadline = Date.now() + delayMs;
+
+  const arm = (remaining) => {
+    if (cancelled) return;
+    const chunk = Math.min(remaining, MAX_TIMEOUT_MS);
+    timer = setTimeout(() => {
+      timer = null;
+      if (cancelled) return;
+      const left = deadline - Date.now();
+      if (left > 0) {
+        arm(left);
+      } else {
+        fn();
+      }
+    }, chunk);
+    timer.unref();
+  };
+
+  arm(delayMs);
+
+  return () => {
+    cancelled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
+
 /**
  * Run a short-lived command without throwing on non-zero exit codes.
  */

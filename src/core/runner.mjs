@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
 import { cleanupPaths, normalizePermissionMode } from "../backends/base.mjs";
+import { resolveTimeoutMs, scheduleLongTimeout } from "../utils/exec.mjs";
 import { resolveCwd } from "../utils/paths.mjs";
 import { appendRollingTail, parseContextWindow, truncateText } from "../utils/text.mjs";
 import { createWorktree, getWorktreeDiff, removeWorktree } from "./worktree.mjs";
@@ -23,12 +24,6 @@ function registerRunnerCleanup(fn) {
       }
     });
   }
-}
-
-function resolveTimeoutMs(val, fallback) {
-  if (val === undefined || val === null || val === "") return fallback;
-  const n = Number(val);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 export function createRunner({ registry, store, config }) {
@@ -60,9 +55,17 @@ export function createRunner({ registry, store, config }) {
     }
   }
 
-  async function executeTurn(record, req, { isResume = false } = {}) {
+  async function executeTurn(record, req, { isResume = false, ownedSessionKey = null } = {}) {
     const backend = registry.getBackend(record.backend);
-    const timeoutMs = resolveTimeoutMs(req.timeout_ms, config.defaultTimeoutMs || 600000);
+    const defaultTimeoutMs = resolveTimeoutMs(config.defaultTimeoutMs, 0);
+    const timeoutMs = resolveTimeoutMs(req.timeout_ms, defaultTimeoutMs);
+    let trackedSessionKey = ownedSessionKey || null;
+    const releaseSessionKey = () => {
+      if (trackedSessionKey) {
+        activeSessions.delete(trackedSessionKey);
+        trackedSessionKey = null;
+      }
+    };
 
     let cancelledBeforeSpawn = false;
     let preSpawnCancelReason = null;
@@ -93,6 +96,7 @@ export function createRunner({ registry, store, config }) {
       );
     } catch (err) {
       activeProcesses.delete(record.agent_id);
+      releaseSessionKey();
       const finishedAt = new Date().toISOString();
       store.update(record.agent_id, {
         status: cancelledBeforeSpawn ? "cancelled" : "failed",
@@ -106,6 +110,7 @@ export function createRunner({ registry, store, config }) {
     if (cancelledBeforeSpawn) {
       cleanupPaths(inv.cleanupPaths);
       activeProcesses.delete(record.agent_id);
+      releaseSessionKey();
       store.update(record.agent_id, {
         status: "cancelled",
         finished_at: new Date().toISOString(),
@@ -117,8 +122,7 @@ export function createRunner({ registry, store, config }) {
 
     const parser = backend.createOutputParser({ parserMode: inv.parserMode });
     const startedMs = Date.now();
-    let trackedSessionKey = null;
-    if (!isResume && record.session_id) {
+    if (!trackedSessionKey && !isResume && record.session_id) {
       const initialKey = `${record.backend}:${record.session_id}`;
       if (!activeSessions.has(initialKey)) {
         activeSessions.add(initialKey);
@@ -132,7 +136,7 @@ export function createRunner({ registry, store, config }) {
       let settled = false;
       let cancelledReason = null;
       let timedOut = false;
-      let timeoutTimer = null;
+      let cancelTimeoutTimer = () => {};
       let killTimer = null;
 
       let child;
@@ -146,10 +150,7 @@ export function createRunner({ registry, store, config }) {
       } catch (err) {
         cleanupPaths(inv.cleanupPaths);
         activeProcesses.delete(record.agent_id);
-        if (trackedSessionKey) {
-          activeSessions.delete(trackedSessionKey);
-          trackedSessionKey = null;
-        }
+        releaseSessionKey();
         store.update(record.agent_id, {
           status: "failed",
           finished_at: new Date().toISOString(),
@@ -191,11 +192,10 @@ export function createRunner({ registry, store, config }) {
       store.update(record.agent_id, { host_pid: process.pid, child_pid: child.pid });
 
       if (timeoutMs > 0) {
-        timeoutTimer = setTimeout(() => {
+        cancelTimeoutTimer = scheduleLongTimeout(() => {
           timedOut = true;
           cancel(`Timed out after ${timeoutMs}ms`);
         }, timeoutMs);
-        timeoutTimer.unref();
       }
 
       const rl = readline.createInterface({
@@ -268,13 +268,10 @@ export function createRunner({ registry, store, config }) {
       const finalizeProcess = async (code, spawnErr = null, exitSignal = null) => {
         if (settled) return;
         settled = true;
-        if (timeoutTimer) clearTimeout(timeoutTimer);
+        cancelTimeoutTimer();
         if (killTimer) clearTimeout(killTimer);
         activeProcesses.delete(record.agent_id);
-        if (trackedSessionKey) {
-          activeSessions.delete(trackedSessionKey);
-          trackedSessionKey = null;
-        }
+        releaseSessionKey();
         try {
           rl.close();
         } catch {
@@ -356,7 +353,7 @@ export function createRunner({ registry, store, config }) {
           exit_code: code,
           child_pid: null,
           output_text: parsed.text || "",
-          artifact_path: artifactPath || record.artifact_path || null,
+          artifact_path: artifactPath,
           reasoning_summary: parsed.reasoning || "",
           usage: parsed.usage || record.usage,
           error: errorMsg,
@@ -439,8 +436,9 @@ export function createRunner({ registry, store, config }) {
   }
 
   function formatWaitResult(rec, req, isTimeoutPending = false) {
+    const maxOutputChars = resolveTimeoutMs(req.max_output_chars, config.maxResponseChars);
     const summary = store.summarize(rec, {
-      maxOutputChars: req.max_output_chars || config.maxResponseChars,
+      maxOutputChars,
       includeEvents: Boolean(req.include_events),
       includeTurns: Boolean(req.include_turns),
     });
@@ -448,7 +446,7 @@ export function createRunner({ registry, store, config }) {
       return {
         ...summary,
         still_running: true,
-        hint: "Agent is still running in background (returned early to prevent MCP call timeout). Call wait_agents or get_agent with this agent_id to collect the final output.",
+        hint: "Agent is still actively running in the background with no execution timeout cap (returned early only to stay under the MCP RPC deadline). Call wait_agents with this agent_id to continue waiting until completion.",
       };
     }
     return summary;
@@ -457,7 +455,7 @@ export function createRunner({ registry, store, config }) {
   async function waitWithAbort(agentId, req) {
     const waitTimeoutMs = resolveTimeoutMs(
       req.wait_timeout_ms,
-      config.defaultWaitTimeoutMs ?? 120000
+      resolveTimeoutMs(config.defaultWaitTimeoutMs, 120000)
     );
 
     let abortHandler = null;
@@ -655,6 +653,11 @@ export function createRunner({ registry, store, config }) {
           status: "running",
           started_at: new Date().toISOString(),
           finished_at: null,
+          duration_ms: null,
+          exit_code: null,
+          output_text: "",
+          artifact_path: null,
+          reasoning_summary: "",
           error: null,
           model: req.model || sourceRecord.model,
           reasoning_effort: req.reasoning_effort || sourceRecord.reasoning_effort,
@@ -679,7 +682,10 @@ export function createRunner({ registry, store, config }) {
       context_window: nextContextWindow,
     };
 
-    const execPromise = executeTurn(targetRecord, turnReq, { isResume: true }).finally(() => {
+    const execPromise = executeTurn(targetRecord, turnReq, {
+      isResume: true,
+      ownedSessionKey: isFork ? null : sessionKey,
+    }).finally(() => {
       if (!isFork) activeSessions.delete(sessionKey);
     });
     execPromise.catch(() => {});

@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { randomId } from "../backends/base.mjs";
+import { scheduleLongTimeout } from "../utils/exec.mjs";
 import { getAgentConnectHome } from "../utils/paths.mjs";
 import { truncateText } from "../utils/text.mjs";
 
@@ -240,11 +241,24 @@ export function createAgentStore({
       const payload = {
         version: 1,
         updated_at: new Date().toISOString(),
-        agents: Array.from(merged.values(), (a) =>
-          typeof a.output_text === "string" && a.output_text.length > 40000
-            ? { ...a, output_text: truncateText(a.output_text, 40000) }
-            : a
-        ),
+        agents: Array.from(merged.values(), (a) => {
+          const nextOutput =
+            typeof a.output_text === "string" && a.output_text.length > 40000
+              ? truncateText(a.output_text, 40000)
+              : a.output_text;
+          const nextReasoning =
+            typeof a.reasoning_summary === "string" && a.reasoning_summary.length > 8000
+              ? truncateText(a.reasoning_summary, 8000)
+              : a.reasoning_summary;
+          if (nextOutput === a.output_text && nextReasoning === a.reasoning_summary) {
+            return a;
+          }
+          return {
+            ...a,
+            output_text: nextOutput,
+            reasoning_summary: nextReasoning,
+          };
+        }),
       };
       const tmpPath = `${storePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
@@ -425,13 +439,10 @@ export function createAgentStore({
     }
 
     return new Promise((resolve) => {
-      let timer = null;
+      let cancelTimer = () => {};
       let settled = false;
       const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
+        cancelTimer();
         emitter.removeListener(`done:${agentId}`, onDone);
         if (signal) {
           signal.removeEventListener("abort", onAbort);
@@ -451,8 +462,7 @@ export function createAgentStore({
         signal.addEventListener("abort", onAbort, { once: true });
       }
       if (timeoutMs > 0) {
-        timer = setTimeout(() => finish(agents.get(agentId)), timeoutMs);
-        timer.unref();
+        cancelTimer = scheduleLongTimeout(() => finish(agents.get(agentId)), timeoutMs);
       }
     });
   }
@@ -480,16 +490,13 @@ export function createAgentStore({
         const alreadyDone = uniqueIds.filter(isFinished);
         if (alreadyDone.length === 0) {
           await new Promise((resolve) => {
-            let timer = null;
+            let cancelTimer = () => {};
             let settled = false;
             const listeners = [];
             const finish = () => {
               if (settled) return;
               settled = true;
-              if (timer) {
-                clearTimeout(timer);
-                timer = null;
-              }
+              cancelTimer();
               for (const [id, fn] of listeners) {
                 emitter.removeListener(`done:${id}`, fn);
               }
@@ -512,8 +519,7 @@ export function createAgentStore({
               signal.addEventListener("abort", finish, { once: true });
             }
             if (timeout_ms > 0) {
-              timer = setTimeout(finish, timeout_ms);
-              timer.unref();
+              cancelTimer = scheduleLongTimeout(finish, timeout_ms);
             }
           });
         }

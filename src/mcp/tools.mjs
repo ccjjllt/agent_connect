@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { getWorktreeDiff } from "../core/worktree.mjs";
+import { resolveTimeoutMs } from "../utils/exec.mjs";
 import { truncateText } from "../utils/text.mjs";
 
 export function buildToolDefinitions() {
@@ -84,12 +85,13 @@ export function buildToolDefinitions() {
     },
     timeout_ms: {
       type: "integer",
-      description: "Execution timeout in milliseconds (default 600000).",
+      description:
+        "Optional hard execution timeout in milliseconds. Default 0 (unlimited — agent runs freely until completion like Antigravity subagents). Only set > 0 when you explicitly want to force-stop a run.",
     },
     wait_timeout_ms: {
       type: "integer",
       description:
-        "Max milliseconds to wait inside this MCP tool call before returning still_running=true (default 120000, prevents 3-minute MCP RPC timeouts; set 0 to wait indefinitely).",
+        "Max milliseconds to wait inside this single MCP tool call before returning still_running=true (default 120000 to stay safely under MCP RPC deadlines; does NOT stop or interrupt the running agent; set 0 to wait indefinitely).",
     },
     name: {
       type: "string",
@@ -224,8 +226,11 @@ export function buildToolDefinitions() {
           disallowed_tools: commonAgentProps.disallowed_tools,
           max_turns: commonAgentProps.max_turns,
           extra_args: commonAgentProps.extra_args,
-          timeout_ms: { type: "integer" },
-          wait_timeout_ms: { type: "integer", default: 120000 },
+          timeout_ms: commonAgentProps.timeout_ms,
+          wait_timeout_ms: {
+            ...commonAgentProps.wait_timeout_ms,
+            default: 120000,
+          },
           max_output_chars: { type: "integer" },
           include_events: { type: "boolean", default: false },
           include_turns: { type: "boolean", default: false },
@@ -253,6 +258,13 @@ export function buildToolDefinitions() {
           timeout_ms: {
             type: "integer",
             default: 120000,
+            description:
+              "Max milliseconds to wait in this single wait_agents call before returning pending_agent_ids (default 120000; does NOT stop or interrupt running agents; set 0 to wait indefinitely).",
+          },
+          wait_timeout_ms: {
+            type: "integer",
+            description:
+              "Optional alias for timeout_ms: max milliseconds to wait in this single wait_agents call before returning pending_agent_ids (does NOT stop or interrupt running agents; set 0 to wait indefinitely).",
           },
           compact: {
             type: "boolean",
@@ -344,8 +356,11 @@ export function buildToolDefinitions() {
           wait: { type: "boolean", default: true },
           compact: { type: "boolean", default: false },
           fail_fast: { type: "boolean", default: false },
-          timeout_ms: { type: "integer" },
-          wait_timeout_ms: { type: "integer", default: 120000 },
+          timeout_ms: commonAgentProps.timeout_ms,
+          wait_timeout_ms: {
+            ...commonAgentProps.wait_timeout_ms,
+            default: 120000,
+          },
         },
       },
     },
@@ -385,8 +400,11 @@ export function buildToolDefinitions() {
             items: { type: "object" },
           },
           concurrency: { type: "integer", default: 4 },
-          timeout_ms: { type: "integer" },
-          wait_timeout_ms: { type: "integer", default: 120000 },
+          timeout_ms: commonAgentProps.timeout_ms,
+          wait_timeout_ms: {
+            ...commonAgentProps.wait_timeout_ms,
+            default: 120000,
+          },
         },
       },
     },
@@ -429,14 +447,22 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
       }
 
       case "wait_agents": {
+        const waitMs = resolveTimeoutMs(
+          args.wait_timeout_ms ?? args.timeout_ms,
+          resolveTimeoutMs(config.defaultWaitTimeoutMs, 120000)
+        );
         const res = await store.waitForMany(args.agent_ids || [], {
           mode: args.mode || "all",
-          timeout_ms: args.timeout_ms ?? config.defaultWaitTimeoutMs ?? 120000,
+          timeout_ms: waitMs,
           signal: ctx?.signal,
         });
         const compact = Boolean(args.compact);
-        return {
+        const pendingIds = res.pending.map((r) => r.agent_id);
+        const out = {
           timed_out: res.timed_out,
+          wait_timed_out: res.timed_out,
+          still_running: pendingIds.length > 0,
+          pending_agent_ids: pendingIds,
           completed: res.completed.map((r) =>
             store.summarize(r, {
               maxOutputChars: config.maxResponseChars,
@@ -448,6 +474,11 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
             store.summarize(r, { compact: true })
           ),
         };
+        if (res.timed_out && pendingIds.length > 0) {
+          out.hint =
+            "Wait window elapsed while agent(s) are still actively running uninterrupted in the background (NOT an agent timeout or failure). Call wait_agents again with pending_agent_ids to continue waiting until completion.";
+        }
+        return out;
       }
 
       case "get_agent": {
@@ -455,16 +486,15 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         if (!rec) {
           throw new Error(`Agent not found: ${args.agent_id}`);
         }
-        const maxOut =
-          args.max_output_chars !== undefined && args.max_output_chars !== null
-            ? Number(args.max_output_chars)
-            : config.maxResponseChars;
+        const maxOut = resolveTimeoutMs(args.max_output_chars, config.maxResponseChars);
         const summary = store.summarize(rec, {
           maxOutputChars: maxOut,
           includeEvents: args.include_events !== false,
           includeTurns: args.include_turns !== false,
         });
+        const isActive = rec.status === "running" || rec.status === "queued";
         if (
+          !isActive &&
           rec.artifact_path &&
           fs.existsSync(rec.artifact_path) &&
           (!maxOut || maxOut > (rec.output_text || "").length)

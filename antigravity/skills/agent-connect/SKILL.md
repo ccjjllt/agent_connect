@@ -24,9 +24,10 @@ Agent Connect integrates with Antigravity CLI in **two complementary ways**:
 
 1. **Discover Backends & Models First**:
    - Call `list_backends` to check CLI readiness and `list_models` (with `query` / `provider`) to choose exact model IDs, `reasoning_effort` (`xhigh`, `max`), and `context_window` (`500k`).
-2. **Full-Autonomy Subagents (`auto_approve` Default & `wait_timeout_ms`)**:
+2. **Full-Autonomy Subagents (`auto_approve`, Unlimited Execution, & `wait_timeout_ms`)**:
    - Default `permission_mode` is `auto_approve` (matching Antigravity subagents without blocking on TTY prompts). Use `permission_mode: "read_only"` for audits/reviews (enforces kernel read-only sandboxing on `codex` and `grok` without interactive plan-mode approval stalls).
-   - Long-running `xhigh`/`max` calls exceeding `wait_timeout_ms` (default `120000` ms) return `still_running: true` safely under MCP's 3-minute limit; collect them via `wait_agents` or `get_agent`.
+   - **No execution timeout cap by default (`defaultTimeoutMs: 0`)**: Subagents run freely until natural completion without cutting off deep reasoning (`ultra`, `persistent`, `xhigh`, `max`). Do NOT pass `timeout_ms` unless you explicitly want to kill a run after a deadline.
+   - Calls exceeding `wait_timeout_ms` (default `120000` ms) return `still_running: true` safely under MCP's 3-minute RPC limit without interrupting the background process; continue calling `wait_agents` whenever `still_running: true` / `pending_agent_ids` is non-empty (`wait_timed_out: true` only indicates the wait slice elapsed, never a failure) until completion.
    - Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`).
 3. **Parallel Work, Cross-Checking & Follow-Ups**:
    - Use `run_agent` for a single focused delegation, `spawn_agent` + `wait_agents` for flexible parallel subagents, or `fanout_agents` to broadcast prompts or run batches across models with bounded concurrency.

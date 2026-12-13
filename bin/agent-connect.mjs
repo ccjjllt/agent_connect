@@ -243,7 +243,7 @@ async function cmdRun(positional, flags) {
   const backend = positional[0] || flags.backend;
   const prompt = flags.prompt || flags.p || positional.slice(1).join(" ");
   if (!backend || !prompt) {
-    console.error("Usage: agent-connect run <codex|opencode|grok> --prompt \"...\" [--model ...] [--effort ...] [--context-window 500k] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]");
+    console.error("Usage: agent-connect run <codex|opencode|grok> --prompt \"...\" [--model ...] [--effort ...] [--context-window 500k] [--timeout-ms 0] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]");
     process.exit(1);
   }
   const ctx = createBridgeContext();

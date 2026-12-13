@@ -99,6 +99,8 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     const manageTool = toolsList.result.tools.find((t) => t.name === "manage_agents");
     assert.ok(manageTool.inputSchema.properties.max_age_ms);
     assert.ok(manageTool.inputSchema.properties.statuses);
+    const waitTool = toolsList.result.tools.find((t) => t.name === "wait_agents");
+    assert.ok(waitTool.inputSchema.properties.wait_timeout_ms);
 
     // 5. resources/list, resources/templates/list & resources/read
     const resList = await sendRpc(4, "resources/list", {});
@@ -110,6 +112,8 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     const statusRes = await sendRpc(5, "resources/read", { uri: "bridge://status" });
     const statusJson = JSON.parse(statusRes.result.contents[0].text);
     assert.equal(statusJson.server, "agent-connect");
+    assert.equal(statusJson.default_timeout_ms, 0);
+    assert.equal(statusJson.default_wait_timeout_ms, 120000);
     assert.equal(statusJson.backends.length, 3);
 
     // 6. tools/call list_backends & list_models (including _meta.progressToken)

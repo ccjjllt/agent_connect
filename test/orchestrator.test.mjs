@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createTempFile } from "../src/backends/base.mjs";
 import { createRegistry } from "../src/backends/registry.mjs";
+import { DEFAULT_CONFIG } from "../src/config.mjs";
 import { createAgentStore } from "../src/core/store.mjs";
 import { createBridgeContext } from "../src/index.mjs";
 import { createToolDispatcher } from "../src/mcp/tools.mjs";
@@ -839,6 +840,187 @@ test("orchestrator fanout inheritance/fail_fast/abort, codeReview errors/large u
     // 8. manage_agents rejects missing agent_id on cancel/remove/cleanup_worktree
     await assert.rejects(() => dispatch("manage_agents", { action: "cancel" }), /requires agent_id/);
     await assert.rejects(() => dispatch("manage_agents", { action: "remove" }), /requires agent_id/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("unlimited default timeout, zero/overflow guards, wait_agents hints, resume reset, and bounded reasoning persistence", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-unlim-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const sessionStateDir = path.join(tmpDir, "sessions");
+  const storePath = path.join(tmpDir, "agents.json");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const longOutScript = path.join(tmpDir, "long-out.mjs");
+  fs.writeFileSync(
+    longOutScript,
+    `
+const mode = process.argv[2];
+if (mode === "long") {
+  console.log(JSON.stringify({ type: "text", sessionId: "sess_long", data: "B".repeat(45000) + "_FULL_TAIL" }));
+} else {
+  console.log(JSON.stringify({ type: "text", sessionId: "sess_long", data: "ok" }));
+}
+`,
+    "utf8"
+  );
+
+  try {
+    // 1. Default config has unlimited execution timeout (0)
+    assert.equal(DEFAULT_CONFIG.defaultTimeoutMs, 0);
+    const defaultCtx = createBridgeContext({ cwd: repoDir, storePath: path.join(tmpDir, "def.json") });
+    assert.equal(defaultCtx.config.defaultTimeoutMs, 0);
+
+    const scriptPath = writeFakeAgentScript(tmpDir);
+    const longBackend = {
+      ...createMockBackend("opencode", longOutScript, sessionStateDir),
+      async buildInvocation(req) {
+        return {
+          bin: process.execPath,
+          args: [longOutScript, req.prompt.includes("LONG_OUT") ? "long" : "short"],
+          stdinText: null,
+          cwd: req.cwd,
+          env: process.env,
+          cleanupPaths: [],
+          outputFilePath: null,
+          parserMode: "jsonl",
+        };
+      },
+    };
+    const registry = createRegistry([
+      createMockBackend("codex", scriptPath, sessionStateDir),
+      longBackend,
+      createMockBackend("grok", scriptPath, sessionStateDir),
+    ]);
+    const ctx = createBridgeContext({ cwd: repoDir, registry, storePath });
+    const dispatch = createToolDispatcher(ctx);
+
+    // 2. Explicit timeout_ms: 0 overrides a positive config.defaultTimeoutMs; explicit timeout_ms: 60 still times out
+    const posCtx = createBridgeContext({ cwd: repoDir, registry, storePath: path.join(tmpDir, "pos.json") });
+    posCtx.config.defaultTimeoutMs = 50;
+    const overrideZero = await posCtx.runner.runAgent({
+      backend: "codex",
+      cwd: repoDir,
+      prompt: "SLEEP_SLOW override zero",
+      timeout_ms: 0,
+      wait_timeout_ms: 5000,
+    });
+    assert.equal(overrideZero.status, "completed");
+    assert.equal(overrideZero.output_text, "slow-done");
+
+    const explicitCap = await ctx.runner.runAgent({
+      backend: "codex",
+      cwd: repoDir,
+      prompt: "SLEEP_SLOW hard cap",
+      timeout_ms: 60,
+      wait_timeout_ms: 5000,
+    });
+    assert.equal(explicitCap.status, "timed_out");
+    assert.match(explicitCap.error, /Agent timed out after 60ms/);
+
+    // 3. Huge timeout_ms > 2^31-1 does not overflow to 1ms or kill agent
+    let sawOverflowWarning = false;
+    const onWarn = (w) => {
+      if (w?.name === "TimeoutOverflowWarning") sawOverflowWarning = true;
+    };
+    process.on("warning", onWarn);
+    try {
+      const hugeRes = await ctx.runner.runAgent({
+        backend: "codex",
+        cwd: repoDir,
+        prompt: "SLEEP_SLOW huge timeout",
+        timeout_ms: 3_000_000_000,
+        wait_timeout_ms: 5000,
+      });
+      assert.equal(hugeRes.status, "completed");
+      assert.equal(hugeRes.output_text, "slow-done");
+      assert.equal(sawOverflowWarning, false);
+    } finally {
+      process.off("warning", onWarn);
+    }
+
+    // 4. wait_agents with short wait slice returns clear non-interrupting status + hint and completes afterwards
+    const bg = await ctx.runner.spawnAgent({
+      backend: "grok",
+      cwd: repoDir,
+      prompt: "SLEEP_SLOW wait_agents check",
+    });
+    const waitSlice = await dispatch("wait_agents", {
+      agent_ids: [bg.agent_id],
+      wait_timeout_ms: 60,
+    });
+    assert.equal(waitSlice.timed_out, true);
+    assert.equal(waitSlice.wait_timed_out, true);
+    assert.equal(waitSlice.still_running, true);
+    assert.deepEqual(waitSlice.pending_agent_ids, [bg.agent_id]);
+    assert.match(waitSlice.hint, /NOT an agent timeout or failure/i);
+
+    const waitDone = await dispatch("wait_agents", {
+      agent_ids: [bg.agent_id],
+      wait_timeout_ms: 5000,
+    });
+    assert.equal(waitDone.timed_out, false);
+    assert.equal(waitDone.wait_timed_out, false);
+    assert.equal(waitDone.still_running, false);
+    assert.deepEqual(waitDone.pending_agent_ids, []);
+    assert.equal(waitDone.completed[0].status, "completed");
+    assert.equal(waitDone.completed[0].output_text, "slow-done");
+
+    // 5. run_agent with max_output_chars: 0 returns full > 40k output without truncation
+    const fullRun = await dispatch("run_agent", {
+      backend: "opencode",
+      cwd: repoDir,
+      prompt: "LONG_OUT",
+      max_output_chars: 0,
+    });
+    assert.equal(fullRun.status, "completed");
+    assert.ok(fullRun.output_text.length > 45000);
+    assert.match(fullRun.output_text, /_FULL_TAIL$/);
+
+    // 6. sendToAgent resume resets stale Turn-1 fields while running and never leaks Turn-1 artifact on failed Turn 2
+    const t1 = await ctx.runner.runAgent({
+      backend: "codex",
+      cwd: repoDir,
+      prompt: "Turn 1 initial",
+    });
+    assert.equal(t1.status, "completed");
+    assert.ok(t1.artifact_path);
+
+    const t2Pending = await ctx.runner.sendToAgent({
+      agent_id: t1.agent_id,
+      prompt: "SLEEP_SLOW Turn 2 running",
+      wait: false,
+    });
+    assert.equal(t2Pending.status, "running");
+    const whileRunning = await dispatch("get_agent", { agent_id: t1.agent_id });
+    assert.equal(whileRunning.output_text, "");
+    assert.equal(whileRunning.artifact_path, null);
+    assert.equal(whileRunning.duration_ms, null);
+    assert.equal(whileRunning.exit_code, null);
+    await ctx.store.waitForOne(t1.agent_id, 5000);
+
+    const t3Fail = await ctx.runner.sendToAgent({
+      agent_id: t1.agent_id,
+      prompt: "FORCE_FAIL Turn 3",
+    });
+    assert.equal(t3Fail.status, "failed");
+    assert.equal(t3Fail.artifact_path, null);
+    const getFailed = await dispatch("get_agent", { agent_id: t1.agent_id, max_output_chars: 0 });
+    assert.equal(getFailed.output_text, "");
+    assert.equal(getFailed.artifact_path, null);
+
+    // 7. persistToDisk bounds oversized reasoning_summary (> 8000 chars) on disk
+    const bigReasonRec = ctx.store.createRecord({ backend: "codex", cwd: repoDir, prompt: "reason" });
+    ctx.store.update(bigReasonRec.agent_id, {
+      status: "completed",
+      reasoning_summary: "R".repeat(12000),
+      finished_at: new Date().toISOString(),
+    });
+    const persisted = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    const savedReasonRec = persisted.agents.find((a) => a.agent_id === bigReasonRec.agent_id);
+    assert.ok(savedReasonRec.reasoning_summary.length <= 8000);
+    assert.match(savedReasonRec.reasoning_summary, /truncated/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
