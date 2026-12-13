@@ -10,13 +10,19 @@ function buildUntrackedPreview(cwd, untrackedFiles, maxTotalChars = 4000) {
   let used = 0;
   for (const rel of untrackedFiles.slice(0, 12)) {
     const full = path.join(cwd, rel);
+    let fd = null;
     try {
       const stat = fs.statSync(full);
-      if (!stat.isFile() || stat.size > 65536) {
+      if (!stat.isFile()) {
         parts.push(`--- ${rel} (${stat.size} bytes, omitted) ---`);
         continue;
       }
-      const buf = fs.readFileSync(full);
+      const sampleLen = Math.min(stat.size, 8192);
+      const buf = Buffer.alloc(sampleLen);
+      if (sampleLen > 0) {
+        fd = fs.openSync(full, "r");
+        fs.readSync(fd, buf, 0, sampleLen, 0);
+      }
       if (buf.includes(0)) {
         parts.push(`--- ${rel} (binary, omitted) ---`);
         continue;
@@ -25,9 +31,21 @@ function buildUntrackedPreview(cwd, untrackedFiles, maxTotalChars = 4000) {
       if (remain <= 80) break;
       const snippet = truncateText(buf.toString("utf8"), Math.min(remain, 1500));
       used += snippet.length;
-      parts.push(`--- ${rel} ---\n${snippet}`);
+      const header =
+        stat.size > sampleLen
+          ? `--- ${rel} (${stat.size} bytes, showing prefix) ---`
+          : `--- ${rel} ---`;
+      parts.push(`${header}\n${snippet}`);
     } catch {
       // ignore unreadable untracked file
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
   return parts.join("\n\n");
@@ -38,19 +56,20 @@ export function createOrchestrator({ runner, store, config }) {
     let taskList = [];
     if (Array.isArray(req.tasks) && req.tasks.length > 0) {
       taskList = req.tasks.map((t, idx) => ({
+        ...t,
         name: t.name || `fanout-${idx + 1}`,
         cwd: t.cwd || req.cwd,
         permission_mode: t.permission_mode || req.permission_mode,
         context_window: t.context_window ?? req.context_window,
         timeout_ms: t.timeout_ms ?? req.timeout_ms,
         worktree: t.worktree ?? req.worktree,
-        ...t,
       }));
     } else if (Array.isArray(req.targets) && req.targets.length > 0) {
       if (!req.prompt) {
         throw new Error("fanout_agents requires `prompt` when using `targets`.");
       }
       taskList = req.targets.map((tgt, idx) => ({
+        ...tgt,
         name: tgt.name || `${tgt.backend}-${tgt.model || "default"}-${idx + 1}`,
         prompt: tgt.prompt || req.prompt,
         cwd: tgt.cwd || req.cwd,
@@ -58,7 +77,6 @@ export function createOrchestrator({ runner, store, config }) {
         context_window: tgt.context_window ?? req.context_window,
         timeout_ms: tgt.timeout_ms ?? req.timeout_ms,
         worktree: tgt.worktree ?? req.worktree,
-        ...tgt,
       }));
     } else {
       throw new Error("fanout_agents requires either `tasks` or `prompt` + `targets`.");
@@ -67,14 +85,13 @@ export function createOrchestrator({ runner, store, config }) {
     const concurrency = Math.max(1, Number(req.concurrency || config.maxConcurrency || 4));
     const failFast = Boolean(req.fail_fast);
     let aborted = false;
-    let launchedIds = [];
 
     const handles = await runner.spawnBatch(taskList, {
       concurrency,
-      onItemDone: async (finished) => {
+      onItemDone: async (finished, _idx, allAgentIds = []) => {
         if (failFast && finished.status !== "completed" && !aborted) {
           aborted = true;
-          for (const otherId of launchedIds) {
+          for (const otherId of allAgentIds) {
             if (otherId === finished.agent_id) continue;
             const other = store.get(otherId);
             if (other && (other.status === "running" || other.status === "queued")) {
@@ -88,7 +105,7 @@ export function createOrchestrator({ runner, store, config }) {
         }
       },
     });
-    launchedIds = handles.map((h) => h.agent_id);
+    const launchedIds = handles.map((h) => h.agent_id);
 
     if (req.wait === false) {
       return {
@@ -100,16 +117,50 @@ export function createOrchestrator({ runner, store, config }) {
       };
     }
 
-    const waitTimeoutMs =
-      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
+    const rawWait =
+      req.wait_timeout_ms !== undefined &&
+      req.wait_timeout_ms !== null &&
+      req.wait_timeout_ms !== ""
         ? Number(req.wait_timeout_ms)
-        : config.defaultWaitTimeoutMs ?? 120000;
+        : NaN;
+    const waitTimeoutMs =
+      Number.isFinite(rawWait) && rawWait >= 0 ? rawWait : config.defaultWaitTimeoutMs ?? 120000;
 
-    const waitRes = await store.waitForMany(launchedIds, {
-      mode: "all",
-      timeout_ms: waitTimeoutMs,
-      signal: req.signal,
-    });
+    const cancelPendingBatch = () => {
+      for (const id of launchedIds) {
+        const cur = store.get(id);
+        if (cur && (cur.status === "running" || cur.status === "queued")) {
+          try {
+            runner.cancelAgent(id, "Request aborted");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    let abortHandler = null;
+    if (req.signal) {
+      if (req.signal.aborted) {
+        cancelPendingBatch();
+      } else {
+        abortHandler = () => cancelPendingBatch();
+        req.signal.addEventListener("abort", abortHandler, { once: true });
+      }
+    }
+
+    let waitRes;
+    try {
+      waitRes = await store.waitForMany(launchedIds, {
+        mode: "all",
+        timeout_ms: waitTimeoutMs,
+        signal: req.signal,
+      });
+    } finally {
+      if (req.signal && abortHandler) {
+        req.signal.removeEventListener("abort", abortHandler);
+      }
+    }
 
     const compact = Boolean(req.compact);
     const results = launchedIds.map((id) =>
@@ -168,8 +219,13 @@ export function createOrchestrator({ runner, store, config }) {
         execFileQuick("git", ["diff", "--stat", `${req.base_branch}...HEAD`], { cwd }),
         execFileQuick("git", ["diff", `${req.base_branch}...HEAD`], { cwd }),
       ]);
+      if (!dRes.ok) {
+        throw new Error(
+          `git diff failed for base_branch '${req.base_branch}': ${dRes.error || dRes.stderr || "unknown error"}`
+        );
+      }
       statText = sRes.ok ? sRes.stdout.trim() : "";
-      diffText = dRes.ok ? dRes.stdout.trim() : "";
+      diffText = dRes.stdout.trim();
     } else if (scope === "commit") {
       if (!req.commit_sha) {
         throw new Error("code_review with scope='commit' requires `commit_sha`.");
@@ -178,8 +234,13 @@ export function createOrchestrator({ runner, store, config }) {
         execFileQuick("git", ["show", "--stat", req.commit_sha], { cwd }),
         execFileQuick("git", ["show", req.commit_sha], { cwd }),
       ]);
+      if (!dRes.ok) {
+        throw new Error(
+          `git show failed for commit_sha '${req.commit_sha}': ${dRes.error || dRes.stderr || "unknown error"}`
+        );
+      }
       statText = sRes.ok ? sRes.stdout.trim() : "";
-      diffText = dRes.ok ? dRes.stdout.trim() : "";
+      diffText = dRes.stdout.trim();
     } else {
       const headRes = await execFileQuick("git", ["rev-parse", "--verify", "HEAD"], { cwd });
       const untrackedRes = await execFileQuick(
@@ -251,8 +312,10 @@ export function createOrchestrator({ runner, store, config }) {
 
     const tasks = reviewers.map((rev, idx) => {
       const focusLine = rev.focus ? `Focus area: ${rev.focus}\n\n` : "";
+      const normBackend = String(rev.backend || "").trim().toLowerCase();
+      const isCodex = normBackend === "codex" || normBackend === "codex-cli";
       const useNativeCodex =
-        rev.backend === "codex" &&
+        isCodex &&
         req.native_review !== false &&
         !req.instructions &&
         !rev.focus &&

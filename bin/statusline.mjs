@@ -169,9 +169,9 @@ function truncateAnsi(str, maxVisibleWidth) {
       }
     }
     if (visible >= limit - 1) {
-      // Check if remaining string has at most 1 visible char
+      // Check if remaining string has at most 1 visible code point
       const restVisible = str.slice(i).replace(/\x1b\[[0-9;]*m/g, "");
-      if (restVisible.length <= 1) {
+      if ([...restVisible].length <= 1) {
         out += str.slice(i);
         break;
       }
@@ -179,9 +179,11 @@ function truncateAnsi(str, maxVisibleWidth) {
       if (sawAnsi) out += ANSI.reset;
       return out;
     }
-    out += str[i];
+    const cp = str.codePointAt(i);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    out += str.slice(i, i + step);
     visible += 1;
-    i += 1;
+    i += step;
   }
   return out;
 }
@@ -248,8 +250,10 @@ function formatAgentLine(agent, nowMs, termWidth) {
 
   let activity = "";
   if (agent.status === "running") {
-    if (agent.last_event?.summary) {
-      activity = ` ${ANSI.dim}→ ${compactText(agent.last_event.summary, 36)}${ANSI.reset}`;
+    const lastSummary =
+      typeof agent.last_event === "string" ? agent.last_event : agent.last_event?.summary;
+    if (lastSummary) {
+      activity = ` ${ANSI.dim}→ ${compactText(lastSummary, 36)}${ANSI.reset}`;
     } else if (agent.output_preview) {
       activity = ` ${ANSI.dim}→ ${compactText(agent.output_preview, 36)}${ANSI.reset}`;
     } else {

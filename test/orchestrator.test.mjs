@@ -664,6 +664,181 @@ test("store scopes active counts, handles AbortSignal + duplicate IDs in waitFor
     assert.equal(ctx.store.get("ag_hist_done").host_pid, process.pid);
     assert.equal(resumed.agent_profile, "plan");
     assert.equal(seenResumes[0].agent_profile, "plan");
+
+    // 4. Multi-process store merge must not let stale terminal turn-1 overwrite newer disk turn-2
+    const mergeStorePath = path.join(tmpDir, "merge-turns.json");
+    const store1 = createAgentStore({ storePath: mergeStorePath });
+    const store2 = createAgentStore({ storePath: mergeStorePath });
+    const r1 = store1.createRecord({ backend: "codex", prompt: "t1" });
+    store1.update(r1.agent_id, {
+      status: "completed",
+      output_text: "turn 1 out",
+      turns: [{ turn: 1, prompt: "t1", response: "r1", status: "completed", timestamp: "2026-01-01T00:00:01.000Z" }],
+      finished_at: "2026-01-01T00:00:01.000Z",
+    });
+    // Simulate a second bridge process resuming and completing turn 2
+    const diskSeed = JSON.parse(fs.readFileSync(mergeStorePath, "utf8"));
+    const updatedDiskAgent = {
+      ...diskSeed.agents[0],
+      host_pid: process.pid + 50000,
+      status: "completed",
+      output_text: "turn 2 out",
+      turns: [
+        ...diskSeed.agents[0].turns,
+        { turn: 2, prompt: "t2", response: "r2", status: "completed", timestamp: "2026-01-01T00:00:02.000Z" },
+      ],
+      finished_at: "2026-01-01T00:00:02.000Z",
+    };
+    fs.writeFileSync(mergeStorePath, JSON.stringify({ version: 1, agents: [updatedDiskAgent] }));
+    store2.createRecord({ backend: "codex", prompt: "unrelated" }); // triggers store2 persist
+    store1.saveNow(); // store1 still has stale turn-1 in memory with own host_pid!
+    const afterMerge = JSON.parse(fs.readFileSync(mergeStorePath, "utf8"));
+    const mergedRec = afterMerge.agents.find((a) => a.agent_id === r1.agent_id);
+    assert.equal(mergedRec.turns.length, 2);
+    assert.equal(mergedRec.output_text, "turn 2 out");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("orchestrator fanout inheritance/fail_fast/abort, codeReview errors/large untracked, runner signals & get_agent artifact", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ac-edge-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const sessionStateDir = path.join(tmpDir, "sessions");
+  const storePath = path.join(tmpDir, "agents.json");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  try {
+    await execFileQuick("git", ["init"], { cwd: repoDir });
+    await execFileQuick("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    await execFileQuick("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "main.txt"), "v1\n", "utf8");
+    await execFileQuick("git", ["add", "main.txt"], { cwd: repoDir });
+    await execFileQuick("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    const scriptPath = writeFakeAgentScript(tmpDir);
+    const sigScript = path.join(tmpDir, "sig-kill.mjs");
+    fs.writeFileSync(sigScript, 'process.kill(process.pid, "SIGKILL");\n', "utf8");
+
+    const baseCodex = createMockBackend("codex", scriptPath, sessionStateDir);
+    const throwingFirstBackend = {
+      ...createMockBackend("opencode", scriptPath, sessionStateDir),
+      async buildInvocation(req, ctx) {
+        if (req.prompt.includes("THROW_BUILD")) {
+          throw new Error("Simulated buildInvocation crash");
+        }
+        return baseCodex.buildInvocation(req, ctx);
+      },
+    };
+    const sigBackend = {
+      ...createMockBackend("grok", scriptPath, sessionStateDir),
+      async buildInvocation(req) {
+        return {
+          bin: process.execPath,
+          args: [sigScript],
+          stdinText: null,
+          cwd: req.cwd,
+          env: process.env,
+          cleanupPaths: [],
+          outputFilePath: null,
+          parserMode: "jsonl",
+        };
+      },
+    };
+
+    const registry = createRegistry([baseCodex, throwingFirstBackend, sigBackend]);
+    const ctx = createBridgeContext({ cwd: repoDir, registry, storePath });
+    const dispatch = createToolDispatcher(ctx);
+
+    // 1. fanoutAgents preserves inherited cwd/name when task has explicit undefined/empty fields
+    const inheritRes = await ctx.orchestrator.fanoutAgents({
+      cwd: repoDir,
+      permission_mode: "read_only",
+      context_window: "500k",
+      tasks: [{ backend: "codex", name: "", cwd: undefined, prompt: "Check inheritance" }],
+    });
+    assert.equal(inheritRes.succeeded, 1);
+    assert.equal(inheritRes.results[0].name, "fanout-1");
+    assert.equal(inheritRes.results[0].cwd, repoDir);
+    assert.equal(inheritRes.results[0].permission_mode, "read_only");
+    assert.equal(inheritRes.results[0].context_window, 500000);
+
+    // 2. fail_fast cancels peer even when task #1 crashes inside buildInvocation before return
+    const ffRes = await ctx.orchestrator.fanoutAgents({
+      cwd: repoDir,
+      fail_fast: true,
+      concurrency: 2,
+      tasks: [
+        { backend: "opencode", name: "crash-1", prompt: "THROW_BUILD" },
+        { backend: "codex", name: "slow-2", prompt: "SLEEP_SLOW peer" },
+      ],
+    });
+    assert.equal(ffRes.results[0].status, "failed");
+    assert.equal(ffRes.results[1].status, "cancelled");
+
+    // 3. signal cancellation on sync fanoutAgents cancels spawned tasks
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort("caller aborted fanout"), 30);
+    const sigFanout = await ctx.orchestrator.fanoutAgents({
+      cwd: repoDir,
+      signal: abortCtrl.signal,
+      tasks: [{ backend: "codex", name: "abort-me", prompt: "SLEEP_SLOW keep running" }],
+    });
+    const abortedRec = await ctx.store.waitForOne(sigFanout.results[0].agent_id, 5000);
+    assert.equal(abortedRec.status, "cancelled");
+
+    // 4. Signal termination error message includes signal name when stderr is empty
+    const sigRun = await ctx.runner.runAgent({
+      backend: "grok",
+      cwd: repoDir,
+      prompt: "Killed by signal",
+    });
+    assert.equal(sigRun.status, "failed");
+    assert.match(sigRun.error, /Process terminated by signal SIGKILL/);
+
+    // 5. codeReview rejects invalid base_branch / commit_sha instead of silently succeeding
+    await assert.rejects(
+      () => ctx.orchestrator.codeReview({ cwd: repoDir, scope: "base", base_branch: "no-such-branch" }),
+      /git diff failed/
+    );
+    await assert.rejects(
+      () => ctx.orchestrator.codeReview({ cwd: repoDir, scope: "commit", commit_sha: "deadbeefdeadbeef" }),
+      /git show failed/
+    );
+
+    // 6. codeReview previews large (>64KB) untracked text file prefix without omitting it
+    fs.writeFileSync(path.join(repoDir, "big_untracked.py"), "# start of big file\n" + "x = 1\n".repeat(12000), "utf8");
+    const bigSeenPrompts = [];
+    const bigSpyRegistry = createRegistry([
+      {
+        ...baseCodex,
+        async buildInvocation(req, c) {
+          bigSeenPrompts.push(req.prompt);
+          return baseCodex.buildInvocation(req, c);
+        },
+      },
+    ]);
+    const bigCtx = createBridgeContext({ cwd: repoDir, registry: bigSpyRegistry, storePath: path.join(tmpDir, "big.json") });
+    await bigCtx.orchestrator.codeReview({ cwd: repoDir, scope: "uncommitted", native_review: false, backend: "codex" });
+    assert.match(bigSeenPrompts[0], /big_untracked\.py.*showing prefix/);
+    assert.match(bigSeenPrompts[0], /# start of big file/);
+
+    // 7. get_agent reads untruncated artifact_path when disk output_text was truncated (or max_output_chars=0)
+    const longRec = ctx.store.createRecord({ backend: "codex", cwd: repoDir, prompt: "big" });
+    const fullText = "A".repeat(45000) + "_END_MARKER";
+    const artPath = ctx.store.saveArtifact(longRec.agent_id, fullText);
+    ctx.store.update(longRec.agent_id, {
+      status: "completed",
+      output_text: "A".repeat(40000),
+      artifact_path: artPath,
+      finished_at: new Date().toISOString(),
+    });
+    const fullGet = await dispatch("get_agent", { agent_id: longRec.agent_id, max_output_chars: 0 });
+    assert.match(fullGet.output_text, /_END_MARKER$/);
+
+    // 8. manage_agents rejects missing agent_id on cancel/remove/cleanup_worktree
+    await assert.rejects(() => dispatch("manage_agents", { action: "cancel" }), /requires agent_id/);
+    await assert.rejects(() => dispatch("manage_agents", { action: "remove" }), /requires agent_id/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -90,6 +90,15 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     const runTool = toolsList.result.tools.find((t) => t.name === "run_agent");
     assert.ok(runTool.inputSchema.properties.context_window);
     assert.ok(runTool.inputSchema.properties.wait_timeout_ms);
+    const sendTool = toolsList.result.tools.find((t) => t.name === "send_to_agent");
+    assert.ok(sendTool.inputSchema.properties.role);
+    assert.ok(sendTool.inputSchema.properties.allowed_tools);
+    const reviewTool = toolsList.result.tools.find((t) => t.name === "code_review");
+    assert.ok(reviewTool.inputSchema.properties.role);
+    assert.ok(reviewTool.inputSchema.properties.output_schema);
+    const manageTool = toolsList.result.tools.find((t) => t.name === "manage_agents");
+    assert.ok(manageTool.inputSchema.properties.max_age_ms);
+    assert.ok(manageTool.inputSchema.properties.statuses);
 
     // 5. resources/list, resources/templates/list & resources/read
     const resList = await sendRpc(4, "resources/list", {});

@@ -9,6 +9,7 @@ import {
 } from "../utils/paths.mjs";
 import { parseContextWindow, parseTomlSections } from "../utils/text.mjs";
 import {
+  cleanupPaths as removeTempPaths,
   composePromptWithRole,
   createEmptyTempDir,
   createTempFile,
@@ -208,120 +209,131 @@ export const codexBackend = {
       };
     }
 
-    const tmpDir = createEmptyTempDir("codex");
-    cleanupPaths.push(tmpDir);
-    const lastMsgFile = path.join(tmpDir, "last_message.txt");
+    try {
+      const tmpDir = createEmptyTempDir("codex");
+      cleanupPaths.push(tmpDir);
+      const lastMsgFile = path.join(tmpDir, "last_message.txt");
 
-    let schemaFile = null;
-    if (req.output_schema) {
-      const schemaStr =
-        typeof req.output_schema === "string"
-          ? req.output_schema
-          : JSON.stringify(req.output_schema, null, 2);
-      const created = createTempFile("codex-schema", "schema.json", schemaStr);
-      cleanupPaths.push(created.dir);
-      schemaFile = created.filePath;
-    }
-
-    const isResume = Boolean(req.session_id) && !req.fork;
-    const isFork = Boolean(req.session_id) && Boolean(req.fork);
-    const args = ["exec"];
-    if (isResume) args.push("resume");
-    else if (isFork) args.push("fork");
-
-    args.push("--json", "-o", lastMsgFile);
-
-    if (!isResume && !isFork) {
-      args.push("--color", "never", "-C", cwd);
-      if (req.agent_profile) {
-        args.push("-p", req.agent_profile);
+      let schemaFile = null;
+      if (req.output_schema) {
+        const schemaStr =
+          typeof req.output_schema === "string"
+            ? req.output_schema
+            : JSON.stringify(req.output_schema, null, 2);
+        const created = createTempFile("codex-schema", "schema.json", schemaStr);
+        cleanupPaths.push(created.dir);
+        schemaFile = created.filePath;
       }
-      if (Array.isArray(req.add_dirs)) {
-        for (const d of req.add_dirs) {
-          args.push("--add-dir", d);
+
+      const isResume = Boolean(req.session_id) && !req.fork;
+      const isFork = Boolean(req.session_id) && Boolean(req.fork);
+      const args = ["exec"];
+      if (isResume) args.push("resume");
+      else if (isFork) args.push("fork");
+
+      args.push("--json", "-o", lastMsgFile);
+
+      if (!isResume && !isFork) {
+        args.push("--color", "never", "-C", cwd);
+        if (req.agent_profile) {
+          args.push("-p", req.agent_profile);
+        }
+        if (Array.isArray(req.add_dirs)) {
+          for (const d of req.add_dirs) {
+            args.push("--add-dir", d);
+          }
+        }
+        if (perm === "read_only") args.push("-s", "read-only", "-c", 'approval_policy="never"');
+        else if (perm === "workspace_write") {
+          args.push("-s", "workspace-write", "-c", 'approval_policy="never"');
+        } else if (perm === "auto_approve") args.push("--approve-for-me");
+        else if (perm === "full_access") args.push("--dangerously-bypass-approvals-and-sandbox");
+      } else {
+        // `codex exec resume` / `fork` do NOT accept `-C` or `-s` flags.
+        if (perm === "read_only") {
+          args.push("-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"');
+        } else if (perm === "workspace_write") {
+          args.push("-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"');
+        } else if (perm === "auto_approve") {
+          args.push("-c", 'sandbox_mode="workspace-write"', "-c", 'approvals_reviewer="auto_review"');
+        } else if (perm === "full_access") {
+          args.push("--dangerously-bypass-approvals-and-sandbox");
         }
       }
-      if (perm === "read_only") args.push("-s", "read-only");
-      else if (perm === "workspace_write") args.push("-s", "workspace-write");
-      else if (perm === "auto_approve") args.push("--approve-for-me");
-      else if (perm === "full_access") args.push("--dangerously-bypass-approvals-and-sandbox");
-    } else {
-      // `codex exec resume` / `fork` do NOT accept `-C` or `-s` flags.
-      if (perm === "read_only") args.push("-c", 'sandbox_mode="read-only"');
-      else if (perm === "workspace_write") args.push("-c", 'sandbox_mode="workspace-write"');
-      else if (perm === "auto_approve") {
-        args.push("-c", 'sandbox_mode="workspace-write"', "-c", 'approvals_reviewer="auto_review"');
-      } else if (perm === "full_access") {
-        args.push("--dangerously-bypass-approvals-and-sandbox");
+
+      if (!gitRepo) {
+        args.push("--skip-git-repo-check");
       }
-    }
 
-    if (!gitRepo) {
-      args.push("--skip-git-repo-check");
-    }
-
-    if (model) {
-      args.push("-m", model);
-    }
-    if (effort) {
-      args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
-    }
-    if (contextTokens) {
-      args.push("-c", `model_context_window=${contextTokens}`);
-    }
-    if (schemaFile) {
-      args.push("--output-schema", schemaFile);
-    }
-
-    const nonImageFiles = [];
-    if (Array.isArray(req.files)) {
-      for (const f of req.files) {
-        if (isImageFile(f)) args.push("-i", f);
-        else nonImageFiles.push(f);
+      if (model) {
+        args.push("-m", model);
       }
-    }
+      if (effort) {
+        args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+      }
+      if (contextTokens) {
+        args.push("-c", `model_context_window=${contextTokens}`);
+      }
+      if (schemaFile) {
+        args.push("--output-schema", schemaFile);
+      }
 
-    if (Array.isArray(config?.backends?.codex?.extraArgs)) {
-      args.push(...config.backends.codex.extraArgs);
-    }
-    if (Array.isArray(req.extra_args)) {
-      args.push(...req.extra_args);
-    }
+      const nonImageFiles = [];
+      if (Array.isArray(req.files)) {
+        for (const f of req.files) {
+          if (isImageFile(f)) args.push("-i", f);
+          else nonImageFiles.push(f);
+        }
+      }
 
-    let promptBody = composePromptWithRole(req.prompt, {
-      role: req.role,
-      system_prompt: req.system_prompt,
-    });
-    if (nonImageFiles.length > 0) {
-      promptBody += `\n\nAttached reference file paths:\n${nonImageFiles.map((f) => `- ${f}`).join("\n")}`;
-    }
+      if (Array.isArray(config?.backends?.codex?.extraArgs)) {
+        args.push(...config.backends.codex.extraArgs);
+      }
+      if (Array.isArray(req.extra_args)) {
+        args.push(...req.extra_args);
+      }
 
-    if (isResume || isFork) {
-      args.push(req.session_id, "-");
-    } else {
-      args.push("-");
-    }
+      let promptBody = composePromptWithRole(req.prompt, {
+        role: req.role,
+        system_prompt: req.system_prompt,
+      });
+      if (nonImageFiles.length > 0) {
+        promptBody += `\n\nAttached reference file paths:\n${nonImageFiles.map((f) => `- ${f}`).join("\n")}`;
+      }
 
-    return {
-      bin,
-      args,
-      stdinText: promptBody,
-      cwd,
-      env: buildChildEnv(req.env),
-      cleanupPaths,
-      outputFilePath: lastMsgFile,
-      parserMode: "jsonl",
-    };
+      if (isResume || isFork) {
+        args.push(req.session_id, "-");
+      } else {
+        args.push("-");
+      }
+
+      return {
+        bin,
+        args,
+        stdinText: promptBody,
+        cwd,
+        env: buildChildEnv(req.env),
+        cleanupPaths,
+        outputFilePath: lastMsgFile,
+        parserMode: "jsonl",
+      };
+    } catch (err) {
+      removeTempPaths(cleanupPaths);
+      throw err;
+    }
   },
 
   createOutputParser({ parserMode = "jsonl" } = {}) {
     let sessionId = null;
     let lastAgentText = "";
     const agentMessages = [];
+    const finalAnswerMessages = [];
     const reasoningParts = [];
     const events = [];
     const rawNonJsonLines = [];
     const errors = [];
+    let turnFailed = false;
+    let hasUnresolvedError = false;
     let usage = null;
     let liveReasoningPreview = "";
 
@@ -347,12 +359,26 @@ export const codexBackend = {
           sessionId = ev.thread_id || ev.session_id || ev.thread?.id || null;
         }
 
-        if (ev.type === "turn.completed" && ev.usage) {
-          usage = ev.usage;
+        if (ev.type === "turn.completed") {
+          if (ev.usage) usage = ev.usage;
+          if (!turnFailed) {
+            hasUnresolvedError = false;
+          }
         }
 
-        if (ev.type === "error" || ev.type === "turn.failed") {
+        if (ev.type === "turn.failed") {
           const msg = ev.message || ev.error?.message || ev.error || JSON.stringify(ev);
+          turnFailed = true;
+          hasUnresolvedError = true;
+          errors.push(String(msg));
+          pushBoundedEvent(events, {
+            type: ev.type,
+            summary: String(msg),
+            timestamp: new Date().toISOString(),
+          });
+        } else if (ev.type === "error") {
+          const msg = ev.message || ev.error?.message || ev.error || JSON.stringify(ev);
+          hasUnresolvedError = true;
           errors.push(String(msg));
           pushBoundedEvent(events, {
             type: ev.type,
@@ -370,6 +396,9 @@ export const codexBackend = {
               lastAgentText = txt;
               if (ev.type === "item.completed") {
                 agentMessages.push(txt);
+                if (item.phase === "final_answer") {
+                  finalAnswerMessages.push(txt);
+                }
               }
             }
           } else if (itemType === "reasoning") {
@@ -408,6 +437,9 @@ export const codexBackend = {
       },
 
       getLiveText() {
+        if (finalAnswerMessages.length > 0) {
+          return finalAnswerMessages[finalAnswerMessages.length - 1];
+        }
         if (lastAgentText) return lastAgentText;
         if (agentMessages.length > 0) return agentMessages[agentMessages.length - 1];
         if (rawNonJsonLines.length > 0) return rawNonJsonLines.slice(-40).join("\n").trim();
@@ -423,6 +455,8 @@ export const codexBackend = {
         let finalText = "";
         if (fileText) {
           finalText = fileText;
+        } else if (finalAnswerMessages.length > 0) {
+          finalText = finalAnswerMessages[finalAnswerMessages.length - 1];
         } else if (agentMessages.length > 0) {
           finalText = agentMessages[agentMessages.length - 1];
         } else if (lastAgentText) {
@@ -433,13 +467,22 @@ export const codexBackend = {
           finalText = stdout.trim();
         }
 
+        const fatalError =
+          exitCode !== 0 || turnFailed
+            ? errors.length > 0
+              ? errors.join("\n")
+              : stderr.trim() || null
+            : errors.length > 0 && (hasUnresolvedError || !finalText)
+            ? errors.join("\n")
+            : null;
+
         return {
           text: finalText,
           reasoning: reasoningParts.join("\n\n").trim(),
           sessionId,
           usage,
-          stopReason: exitCode === 0 ? "EndTurn" : "Error",
-          error: errors.length > 0 ? errors.join("\n") : exitCode !== 0 ? stderr.trim() : null,
+          stopReason: exitCode === 0 && !fatalError ? "EndTurn" : "Error",
+          error: fatalError,
           events,
         };
       },

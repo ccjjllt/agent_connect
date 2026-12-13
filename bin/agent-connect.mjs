@@ -14,6 +14,17 @@ const BIN_PATH = path.resolve(__dirname, "agent-connect.mjs");
 const STATUSLINE_PATH = path.resolve(__dirname, "statusline.mjs");
 const CUSTOM_AGENTS = ["codex-agent", "opencode-agent", "grok-agent"];
 
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "refresh",
+  "include-hidden",
+  "worktree",
+  "uninstall",
+  "force-statusline",
+  "help",
+  "h",
+]);
+
 function parseArgs(argv) {
   const flags = {};
   const positional = [];
@@ -28,6 +39,8 @@ function parseArgs(argv) {
       const eqIdx = key.indexOf("=");
       if (eqIdx !== -1) {
         flags[key.slice(0, eqIdx)] = key.slice(eqIdx + 1);
+      } else if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
       } else {
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith("--")) {
@@ -39,12 +52,16 @@ function parseArgs(argv) {
       }
     } else if (arg.startsWith("-") && arg.length === 2) {
       const short = arg.slice(1);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
-        flags[short] = next;
-        i += 1;
-      } else {
+      if (BOOLEAN_FLAGS.has(short)) {
         flags[short] = true;
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined) {
+          flags[short] = next;
+          i += 1;
+        } else {
+          flags[short] = true;
+        }
       }
     } else {
       positional.push(arg);
@@ -236,6 +253,12 @@ async function cmdRun(positional, flags) {
     model: flags.model || flags.m,
     reasoning_effort: flags.effort || flags["reasoning-effort"],
     context_window: flags["context-window"] || flags.context_window,
+    timeout_ms:
+      flags.timeout !== undefined
+        ? Number(flags.timeout)
+        : flags["timeout-ms"] !== undefined
+        ? Number(flags["timeout-ms"])
+        : undefined,
     wait_timeout_ms:
       flags["wait-timeout"] !== undefined
         ? Number(flags["wait-timeout"])

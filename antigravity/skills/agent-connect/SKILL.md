@@ -25,7 +25,7 @@ Agent Connect integrates with Antigravity CLI in **two complementary ways**:
 1. **Discover Backends & Models First**:
    - Call `list_backends` to check CLI readiness and `list_models` (with `query` / `provider`) to choose exact model IDs, `reasoning_effort` (`xhigh`, `max`), and `context_window` (`500k`).
 2. **Full-Autonomy Subagents (`auto_approve` Default & `wait_timeout_ms`)**:
-   - Default `permission_mode` is `auto_approve` (matching Antigravity subagents without blocking on TTY prompts; use `read_only` for audits/reviews).
+   - Default `permission_mode` is `auto_approve` (matching Antigravity subagents without blocking on TTY prompts). Use `permission_mode: "read_only"` for audits/reviews (enforces kernel read-only sandboxing on `codex` and `grok` without interactive plan-mode approval stalls).
    - Long-running `xhigh`/`max` calls exceeding `wait_timeout_ms` (default `120000` ms) return `still_running: true` safely under MCP's 3-minute limit; collect them via `wait_agents` or `get_agent`.
    - Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`).
 3. **Parallel Work, Cross-Checking & Follow-Ups**:

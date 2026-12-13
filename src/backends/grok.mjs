@@ -9,6 +9,7 @@ import {
   parseTomlSections,
 } from "../utils/text.mjs";
 import {
+  cleanupPaths as removeTempPaths,
   createTempFile,
   filterModels,
   normalizePermissionMode,
@@ -258,8 +259,15 @@ async function fetchGrokCliModels(binPath, refresh = false) {
     env: buildChildEnv(),
     timeoutMs: 8000,
   });
-  const info = parseGrokModelsCliOutput(`${modRes.stdout || ""}\n${modRes.stderr || ""}`);
-  if (modRes.ok || !info.unauthenticated) {
+  const parsed = parseGrokModelsCliOutput(`${modRes.stdout || ""}\n${modRes.stderr || ""}`);
+  const info = {
+    ...parsed,
+    cliOk: modRes.ok,
+    cliError: modRes.ok
+      ? null
+      : modRes.error || modRes.stderr?.trim() || "Failed to query grok models",
+  };
+  if (modRes.ok) {
     cliModelsCache = { ts: now, binPath, homeDir, info };
   }
   return info;
@@ -282,7 +290,13 @@ export const grokBackend = {
     const grokCfg = readGrokConfig();
     const cached = readGrokModelsCache();
     let version = binPath ? versionCache.get(binPath) || null : null;
-    let cliInfo = { defaultModel: null, models: [], unauthenticated: false };
+    let cliInfo = {
+      defaultModel: null,
+      models: [],
+      unauthenticated: false,
+      cliOk: true,
+      cliError: null,
+    };
 
     if (binPath) {
       const [verRes, modInfo] = await Promise.all([
@@ -299,11 +313,16 @@ export const grokBackend = {
     }
 
     const mergedModels = mergeGrokModels(cached.models, cliInfo.models);
-    const authenticated = Boolean(binPath) && !cliInfo.unauthenticated;
+    const authenticated =
+      Boolean(binPath) &&
+      !cliInfo.unauthenticated &&
+      (cliInfo.cliOk || cached.models.length > 0);
     const authNote = !binPath
       ? "Grok CLI binary not found"
       : cliInfo.unauthenticated
       ? "Grok CLI is not authenticated. Run 'grok login' in terminal to sign in."
+      : !cliInfo.cliOk && cached.models.length === 0
+      ? `Grok CLI check failed: ${cliInfo.cliError || "unknown error"}`
       : "Authenticated";
 
     return {
@@ -359,129 +378,172 @@ export const grokBackend = {
       req.permission_mode,
       config.defaultPermissionMode || "auto_approve"
     );
+    const contextTokens = parseContextWindow(req.context_window);
     const cleanupPaths = [];
 
-    let promptContent = String(req.prompt ?? "");
-    if (Array.isArray(req.files) && req.files.length > 0) {
-      promptContent += `\n\nReferenced files:\n${req.files.map((f) => `- ${f}`).join("\n")}`;
-    }
-
-    const promptFile = createTempFile("grok-prompt", "prompt.md", promptContent);
-    cleanupPaths.push(promptFile.dir);
-
-    const args = [
-      "--prompt-file",
-      promptFile.filePath,
-      "--cwd",
-      req.cwd,
-      "--output-format",
-      "streaming-json",
-    ];
-
-    if (req.session_id) {
-      args.push("-r", req.session_id);
-      if (req.fork) args.push("--fork-session");
-    } else if (req.named_session_id) {
-      args.push("-s", req.named_session_id);
-    }
-
-    const model = req.model || config?.backends?.grok?.defaultModel;
-    if (model) {
-      args.push("-m", model);
-    }
-
-    const extraEnv = { ...(req.env || {}) };
-    const contextTokens = parseContextWindow(req.context_window);
-    if (contextTokens) {
-      const realGrokHome = extraEnv.GROK_HOME
-        ? path.resolve(extraEnv.GROK_HOME)
-        : getGrokHome();
-      const grokCfg = readGrokConfig(realGrokHome);
-      const cached = readGrokModelsCache(realGrokHome);
-      const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
-      const targetModel =
-        model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
-      const overlayDir = createGrokConfigOverlay(realGrokHome, targetModel, contextTokens);
-      cleanupPaths.push(overlayDir);
-      extraEnv.GROK_HOME = overlayDir;
-    }
-
-    if (req.reasoning_effort) {
-      args.push("--reasoning-effort", req.reasoning_effort);
-    }
-
-    if (req.agent_profile) {
-      args.push("--agent", req.agent_profile);
-    }
-
-    if (req.system_prompt) {
-      args.push("--system-prompt", req.system_prompt);
-    }
-    if (req.role) {
-      args.push("--rules", `Your assigned role in this multi-agent session: ${req.role}`);
-    }
-
-    const disallowed = [];
-    if (perm === "read_only") {
-      args.push("--permission-mode", "plan");
-      disallowed.push("run_terminal_cmd", "StrReplace", "search_replace", "write", "Delete");
-    } else if (perm === "workspace_write") {
-      args.push("--permission-mode", "acceptEdits", "--sandbox", "enabled", "--always-approve");
-    } else if (perm === "auto_approve") {
-      args.push("--permission-mode", "auto", "--always-approve");
-    } else if (perm === "full_access") {
-      args.push("--permission-mode", "bypassPermissions", "--always-approve");
-    }
-
-    const explicitlyAllowsQuestion =
-      Array.isArray(req.allowed_tools) && req.allowed_tools.includes("ask_user_question");
-    if (!explicitlyAllowsQuestion && !disallowed.includes("ask_user_question")) {
-      disallowed.push("ask_user_question");
-    }
-
-    if (Array.isArray(req.allowed_tools) && req.allowed_tools.length > 0) {
-      args.push("--tools", req.allowed_tools.join(","));
-    }
-
-    if (Array.isArray(req.disallowed_tools) && req.disallowed_tools.length > 0) {
-      for (const t of req.disallowed_tools) {
-        if (!disallowed.includes(t)) disallowed.push(t);
+    try {
+      let promptContent = String(req.prompt ?? "");
+      if (Array.isArray(req.files) && req.files.length > 0) {
+        promptContent += `\n\nReferenced files:\n${req.files.map((f) => `- ${f}`).join("\n")}`;
       }
-    }
 
-    if (disallowed.length > 0) {
-      args.push("--disallowed-tools", disallowed.join(","));
-    }
+      const promptFile = createTempFile("grok-prompt", "prompt.md", promptContent);
+      cleanupPaths.push(promptFile.dir);
 
-    if (req.output_schema) {
-      const schemaStr =
-        typeof req.output_schema === "string"
-          ? req.output_schema
-          : JSON.stringify(req.output_schema);
-      args.push("--json-schema", schemaStr);
-    }
+      const args = [
+        "--prompt-file",
+        promptFile.filePath,
+        "--cwd",
+        req.cwd,
+        "--output-format",
+        "streaming-json",
+      ];
 
-    if (req.max_turns) {
-      args.push("--max-turns", String(req.max_turns));
-    }
+      if (req.session_id) {
+        args.push("-r", req.session_id);
+        if (req.fork) args.push("--fork-session");
+      } else if (req.named_session_id) {
+        args.push("-s", req.named_session_id);
+      }
 
-    if (Array.isArray(config?.backends?.grok?.extraArgs)) {
-      args.push(...config.backends.grok.extraArgs);
-    }
-    if (Array.isArray(req.extra_args)) {
-      args.push(...req.extra_args);
-    }
+      const model = req.model || config?.backends?.grok?.defaultModel;
+      if (model) {
+        args.push("-m", model);
+      }
 
-    return {
-      bin,
-      args,
-      stdinText: null,
-      cwd: req.cwd,
-      env: buildChildEnv(extraEnv),
-      cleanupPaths,
-      outputFilePath: null,
-      parserMode: "jsonl",
-    };
+      const extraEnv = { ...(req.env || {}) };
+      if (contextTokens) {
+        const realGrokHome = extraEnv.GROK_HOME
+          ? path.resolve(extraEnv.GROK_HOME)
+          : getGrokHome();
+        const grokCfg = readGrokConfig(realGrokHome);
+        const cached = readGrokModelsCache(realGrokHome);
+        const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
+        const targetModel =
+          model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
+        const overlayDir = createGrokConfigOverlay(realGrokHome, targetModel, contextTokens);
+        cleanupPaths.push(overlayDir);
+        extraEnv.GROK_HOME = overlayDir;
+      }
+
+      if (req.reasoning_effort) {
+        args.push("--reasoning-effort", req.reasoning_effort);
+      }
+
+      if (req.agent_profile) {
+        args.push("--agent", req.agent_profile);
+      }
+
+      if (req.system_prompt) {
+        args.push("--system-prompt", req.system_prompt);
+      }
+      if (req.role) {
+        args.push("--rules", `Your assigned role in this multi-agent session: ${req.role}`);
+      }
+
+      const combinedExtraArgs = [
+        ...(Array.isArray(config?.backends?.grok?.extraArgs) ? config.backends.grok.extraArgs : []),
+        ...(Array.isArray(req.extra_args) ? req.extra_args : []),
+      ];
+      const hasExtraPermOrPlan = combinedExtraArgs.some(
+        (a) =>
+          typeof a === "string" &&
+          (a === "--permission-mode" ||
+            a.startsWith("--permission-mode=") ||
+            a === "--no-plan" ||
+            a === "--plan")
+      );
+
+      const disallowed = [];
+      if (perm === "read_only") {
+        // Use kernel read-only sandbox + auto/always-approve + --no-plan instead of interactive plan mode
+        // so headless read-only reviews do not stall or abort on interactive approval prompts.
+        args.push(
+          "--sandbox",
+          "read-only",
+          "--permission-mode",
+          "auto",
+          "--always-approve",
+          "--no-plan"
+        );
+        disallowed.push(
+          "run_terminal_cmd",
+          "StrReplace",
+          "search_replace",
+          "write",
+          "Delete",
+          "monitor",
+          "workflow",
+          "scheduler_create",
+          "scheduler_delete",
+          "scheduler_list",
+          "enter_plan_mode",
+          "exit_plan_mode"
+        );
+      } else {
+        if (perm === "workspace_write") {
+          args.push("--permission-mode", "acceptEdits", "--sandbox", "enabled", "--always-approve");
+        } else if (perm === "auto_approve") {
+          args.push("--permission-mode", "auto", "--always-approve");
+        } else if (perm === "full_access") {
+          args.push("--permission-mode", "bypassPermissions", "--always-approve");
+        }
+        if (!hasExtraPermOrPlan) {
+          args.push("--no-plan");
+        }
+      }
+
+      const allowedSet = new Set(Array.isArray(req.allowed_tools) ? req.allowed_tools : []);
+      for (const blockedInHeadless of ["ask_user_question", "enter_plan_mode", "exit_plan_mode"]) {
+        if (!allowedSet.has(blockedInHeadless) && !disallowed.includes(blockedInHeadless)) {
+          disallowed.push(blockedInHeadless);
+        }
+      }
+
+      if (Array.isArray(req.allowed_tools) && req.allowed_tools.length > 0) {
+        args.push("--tools", req.allowed_tools.join(","));
+      }
+
+      if (Array.isArray(req.disallowed_tools) && req.disallowed_tools.length > 0) {
+        for (const t of req.disallowed_tools) {
+          if (!disallowed.includes(t)) disallowed.push(t);
+        }
+      }
+
+      if (disallowed.length > 0) {
+        args.push("--disallowed-tools", disallowed.join(","));
+      }
+
+      if (req.output_schema) {
+        const schemaStr =
+          typeof req.output_schema === "string"
+            ? req.output_schema
+            : JSON.stringify(req.output_schema);
+        args.push("--json-schema", schemaStr);
+      }
+
+      if (req.max_turns) {
+        args.push("--max-turns", String(req.max_turns));
+      }
+
+      if (combinedExtraArgs.length > 0) {
+        args.push(...combinedExtraArgs);
+      }
+
+      return {
+        bin,
+        args,
+        stdinText: null,
+        cwd: req.cwd,
+        env: buildChildEnv(extraEnv),
+        cleanupPaths,
+        outputFilePath: null,
+        parserMode: "jsonl",
+      };
+    } catch (err) {
+      removeTempPaths(cleanupPaths);
+      throw err;
+    }
   },
 
   createOutputParser() {
@@ -493,10 +555,40 @@ export const grokBackend = {
     const events = [];
     const rawNonJsonLines = [];
     const errors = [];
+    const activeSubagentIds = new Set();
+    const subagentTextBuffer = [];
+    let needsTextSeparator = false;
+    let hasUnresolvedError = false;
     let sawJsonEvent = false;
     let usage = null;
     let liveTextPreview = "";
     let liveReasoningPreview = "";
+
+    function formatToolCallSummary(ev) {
+      const name = String(ev.toolName || ev.title || ev.tool || ev.name || "tool").trim();
+      let detail = "";
+      if (ev.rawInput && typeof ev.rawInput === "object") {
+        const raw =
+          ev.rawInput.target_file ??
+          ev.rawInput.path ??
+          ev.rawInput.file_path ??
+          ev.rawInput.command ??
+          ev.rawInput.pattern ??
+          ev.rawInput.query ??
+          ev.rawInput.description;
+        if (typeof raw === "string" && raw.trim()) {
+          const s = raw.trim();
+          const hasPathKey = Boolean(
+            ev.rawInput.target_file || ev.rawInput.path || ev.rawInput.file_path
+          );
+          detail = (hasPathKey && s.includes("/") && s.length > 50 ? path.basename(s) : s).slice(
+            0,
+            120
+          );
+        }
+      }
+      return (detail ? `${name}: ${detail}` : name).slice(0, 180);
+    }
 
     return {
       feedLine(line) {
@@ -521,12 +613,30 @@ export const grokBackend = {
         }
 
         if (ev.type === "text" && typeof ev.data === "string") {
+          if (activeSubagentIds.size > 0) {
+            subagentTextBuffer.push(ev.data);
+            return;
+          }
+          if (needsTextSeparator && textChunks.length > 0 && ev.data) {
+            const prev = textChunks[textChunks.length - 1];
+            if (!/\s$/.test(prev) && !/^\s/.test(ev.data)) {
+              textChunks.push("\n\n");
+              liveTextPreview = appendRollingTail(liveTextPreview, "\n\n", 4096);
+            }
+          }
+          needsTextSeparator = false;
           textChunks.push(ev.data);
           liveTextPreview = appendRollingTail(liveTextPreview, ev.data, 4096);
+          if (ev.data.trim()) {
+            hasUnresolvedError = false;
+          }
           return;
         }
 
         if (ev.type === "thought" && typeof ev.data === "string") {
+          if (textChunks.length > 0) {
+            needsTextSeparator = true;
+          }
           thoughtChunks.push(ev.data);
           liveReasoningPreview = appendRollingTail(liveReasoningPreview, ev.data, 4096);
           const nowIso = new Date().toISOString();
@@ -544,16 +654,81 @@ export const grokBackend = {
           return;
         }
 
+        if (ev.type === "usage") {
+          if (ev.usage && typeof ev.usage === "object") {
+            usage = ev.usage;
+          }
+          return;
+        }
+
+        if (ev.type === "tool_call") {
+          if (textChunks.length > 0) {
+            needsTextSeparator = true;
+          }
+          const toolName = ev.toolName || ev.title || ev.tool || ev.name || "";
+          if (
+            (toolName === "spawn_subagent" || toolName === "task") &&
+            ev.toolCallId &&
+            !ev.rawInput?.run_in_background
+          ) {
+            activeSubagentIds.add(ev.toolCallId);
+          }
+          pushBoundedEvent(events, {
+            type: "tool_call",
+            summary: formatToolCallSummary(ev),
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (ev.type === "tool_call_update") {
+          if (
+            ev.toolCallId &&
+            activeSubagentIds.has(ev.toolCallId) &&
+            (ev.status === "completed" ||
+              ev.status === "failed" ||
+              ev.status === "error" ||
+              ev.rawOutput?.type === "SubagentCompleted")
+          ) {
+            activeSubagentIds.delete(ev.toolCallId);
+            if (activeSubagentIds.size === 0) {
+              subagentTextBuffer.length = 0;
+            }
+            if (textChunks.length > 0) {
+              needsTextSeparator = true;
+            }
+          }
+          if (ev.status === "failed" || ev.status === "error") {
+            pushBoundedEvent(events, {
+              type: "tool_call_update",
+              summary: `${formatToolCallSummary(ev)} (${ev.status})`.slice(0, 180),
+              timestamp: new Date().toISOString(),
+            });
+          }
+          return;
+        }
+
         if (ev.type === "end") {
           stopReason = ev.stopReason || "EndTurn";
           requestId = ev.requestId || null;
-          if (ev.usage) usage = ev.usage;
+          if (ev.usage || ev.total_cost_usd !== undefined || ev.num_turns !== undefined) {
+            usage = {
+              ...(usage && typeof usage === "object" ? usage : {}),
+              ...(ev.usage && typeof ev.usage === "object" ? ev.usage : {}),
+            };
+            if (ev.total_cost_usd !== undefined) usage.cost = ev.total_cost_usd;
+            if (ev.num_turns !== undefined) usage.num_turns = ev.num_turns;
+          }
+          if (/^(end_turn|endturn|stop)$/i.test(stopReason) && textChunks.join("").trim().length > 0) {
+            hasUnresolvedError = false;
+          }
           return;
         }
 
         if (ev.type === "error" || ev.error) {
           const msg = ev.message || ev.error?.message || ev.error || JSON.stringify(ev);
           errors.push(String(msg));
+          hasUnresolvedError = true;
           pushBoundedEvent(events, {
             type: "error",
             summary: String(msg),
@@ -568,6 +743,7 @@ export const grokBackend = {
           liveTextPreview = appendRollingTail(liveTextPreview, ev.text, 4096);
           if (ev.stopReason) stopReason = ev.stopReason;
           if (ev.requestId) requestId = ev.requestId;
+          if (ev.text.trim()) hasUnresolvedError = false;
           return;
         }
 
@@ -598,20 +774,51 @@ export const grokBackend = {
 
       finalize({ stdout = "", stderr = "", exitCode } = {}) {
         let text = textChunks.join("").trim();
+        if (!text && subagentTextBuffer.length > 0) {
+          text = subagentTextBuffer.join("").trim();
+        }
         if (!text && rawNonJsonLines.length > 0) {
           text = rawNonJsonLines.join("\n").trim();
         }
         if (!text && !sawJsonEvent && errors.length === 0 && stdout.trim()) {
           text = stdout.trim();
         }
+
+        const permAbortLines = String(stderr || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(
+            (l) =>
+              /^permission required:/i.test(l) ||
+              /headless run cannot ask for approval/i.test(l)
+          );
+        if (permAbortLines.length > 0) {
+          if (!stopReason || /^(end_turn|endturn|stop)$/i.test(stopReason)) {
+            stopReason = "PermissionRequired";
+          }
+          for (const pl of permAbortLines) {
+            if (!errors.includes(pl)) errors.push(pl);
+          }
+          hasUnresolvedError = true;
+        }
+
+        const fatalError =
+          exitCode !== 0
+            ? errors.length > 0
+              ? errors.join("\n")
+              : stderr.trim() || null
+            : errors.length > 0 && (hasUnresolvedError || !text)
+            ? errors.join("\n")
+            : null;
+
         return {
           text,
           reasoning: thoughtChunks.join("").trim(),
           sessionId,
           usage,
           requestId,
-          stopReason: stopReason || (exitCode === 0 ? "EndTurn" : "Error"),
-          error: errors.length > 0 ? errors.join("\n") : exitCode !== 0 ? stderr.trim() : null,
+          stopReason: stopReason || (exitCode === 0 && !fatalError ? "EndTurn" : "Error"),
+          error: fatalError,
           events,
         };
       },

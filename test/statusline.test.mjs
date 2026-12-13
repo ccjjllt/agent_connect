@@ -204,6 +204,7 @@ test("statusline isolates live snapshots per AGENT_CONNECT_OWNER_PID even for id
     assert.equal(outA.code, 0);
     const plainA = stripAnsi(outA.stdout);
     assert.match(plainA, /session-a-worker/);
+    assert.match(plainA, /→ Running session A/);
     assert.doesNotMatch(plainA, /session-b-worker/);
 
     const outB = await runStatusline({
@@ -223,6 +224,37 @@ test("statusline isolates live snapshots per AGENT_CONNECT_OWNER_PID even for id
     });
     assert.equal(outUnknown.code, 0);
     assert.equal(outUnknown.stdout, "");
+
+    // Surrogate-pair truncation test (4-byte emoji code points must not split)
+    fs.writeFileSync(
+      path.join(liveDir, "44444.json"),
+      JSON.stringify({
+        owner_pid: 44444,
+        updated_at: now,
+        agents: [
+          {
+            agent_id: "ag_uni",
+            backend: "codex",
+            model: "gpt-6.3-astra",
+            role: "unicode-role",
+            status: "running",
+            host_pid: process.pid,
+            cwd: sharedCwd,
+            started_at: now - 1000,
+            last_event: { summary: "🚀".repeat(25) },
+          },
+        ],
+      })
+    );
+    const outUni = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 48, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "44444" },
+    });
+    assert.equal(outUni.code, 0);
+    const plainUni = stripAnsi(outUni.stdout).trimEnd();
+    assert.equal(plainUni.includes("\uFFFD"), false);
+    assert.equal(/\uD83D(?![\uDC00-\uDFFF])/.test(plainUni), false);
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
   }

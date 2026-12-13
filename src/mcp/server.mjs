@@ -246,6 +246,14 @@ export function createMcpServer({
     const onClose = () => {
       if (closed) return;
       closed = true;
+      for (const reqState of inFlightRequests.values()) {
+        reqState.cancelled = true;
+        try {
+          reqState.controller.abort("Server closing");
+        } catch {
+          // ignore
+        }
+      }
       runner.cleanupAllRunning();
       try {
         rl.close();

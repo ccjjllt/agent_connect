@@ -6,16 +6,38 @@ import { resolveCwd } from "../utils/paths.mjs";
 import { appendRollingTail, parseContextWindow, truncateText } from "../utils/text.mjs";
 import { createWorktree, getWorktreeDiff, removeWorktree } from "./worktree.mjs";
 
+const runnerCleanupCallbacks = new Set();
+let beforeExitRegistered = false;
+
+function registerRunnerCleanup(fn) {
+  runnerCleanupCallbacks.add(fn);
+  if (!beforeExitRegistered) {
+    beforeExitRegistered = true;
+    process.once("beforeExit", () => {
+      for (const cb of runnerCleanupCallbacks) {
+        try {
+          cb();
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
+}
+
+function resolveTimeoutMs(val, fallback) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 export function createRunner({ registry, store, config }) {
   const activeProcesses = new Map(); // agent_id -> { child, cancel }
   const activeSessions = new Set(); // "<backend>:<session_id>" guard for concurrent resume
 
-  function registerProcessHandlers() {
-    process.once("beforeExit", () => {
-      cleanupAllRunning();
-    });
-  }
-  registerProcessHandlers();
+  registerRunnerCleanup(() => {
+    cleanupAllRunning();
+  });
 
   function cleanupAllRunning() {
     for (const [agentId, ctrl] of activeProcesses.entries()) {
@@ -40,10 +62,7 @@ export function createRunner({ registry, store, config }) {
 
   async function executeTurn(record, req, { isResume = false } = {}) {
     const backend = registry.getBackend(record.backend);
-    const timeoutMs =
-      req.timeout_ms !== undefined && req.timeout_ms !== null
-        ? Number(req.timeout_ms)
-        : config.defaultTimeoutMs || 600000;
+    const timeoutMs = resolveTimeoutMs(req.timeout_ms, config.defaultTimeoutMs || 600000);
 
     let cancelledBeforeSpawn = false;
     let preSpawnCancelReason = null;
@@ -76,10 +95,10 @@ export function createRunner({ registry, store, config }) {
       activeProcesses.delete(record.agent_id);
       const finishedAt = new Date().toISOString();
       store.update(record.agent_id, {
-        status: "failed",
+        status: cancelledBeforeSpawn ? "cancelled" : "failed",
         finished_at: finishedAt,
         duration_ms: Date.now() - Date.parse(record.started_at || record.created_at),
-        error: err.message,
+        error: cancelledBeforeSpawn ? preSpawnCancelReason || "Cancelled by caller" : err.message,
       });
       return store.get(record.agent_id);
     }
@@ -99,6 +118,13 @@ export function createRunner({ registry, store, config }) {
     const parser = backend.createOutputParser({ parserMode: inv.parserMode });
     const startedMs = Date.now();
     let trackedSessionKey = null;
+    if (!isResume && record.session_id) {
+      const initialKey = `${record.backend}:${record.session_id}`;
+      if (!activeSessions.has(initialKey)) {
+        activeSessions.add(initialKey);
+        trackedSessionKey = initialKey;
+      }
+    }
 
     return new Promise((resolve) => {
       let stdoutFull = "";
@@ -120,6 +146,10 @@ export function createRunner({ registry, store, config }) {
       } catch (err) {
         cleanupPaths(inv.cleanupPaths);
         activeProcesses.delete(record.agent_id);
+        if (trackedSessionKey) {
+          activeSessions.delete(trackedSessionKey);
+          trackedSessionKey = null;
+        }
         store.update(record.agent_id, {
           status: "failed",
           finished_at: new Date().toISOString(),
@@ -235,7 +265,7 @@ export function createRunner({ registry, store, config }) {
         store.notifyLiveUpdate({ immediate: false });
       });
 
-      const finalizeProcess = async (code, spawnErr = null) => {
+      const finalizeProcess = async (code, spawnErr = null, exitSignal = null) => {
         if (settled) return;
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -281,7 +311,12 @@ export function createRunner({ registry, store, config }) {
           errorMsg = spawnErr.message;
         } else if (code !== 0) {
           status = "failed";
-          errorMsg = errorMsg || stderrTail.trim() || `Process exited with code ${code}`;
+          errorMsg =
+            errorMsg ||
+            stderrTail.trim() ||
+            (exitSignal
+              ? `Process terminated by signal ${exitSignal}`
+              : `Process exited with code ${code}`);
         } else if (parsed.error) {
           status = "failed";
         }
@@ -335,11 +370,11 @@ export function createRunner({ registry, store, config }) {
       };
 
       child.on("error", (err) => {
-        finalizeProcess(null, err);
+        finalizeProcess(null, err, null);
       });
 
-      child.on("close", (code) => {
-        finalizeProcess(code, null);
+      child.on("close", (code, signal) => {
+        finalizeProcess(code, null, signal);
       });
 
       child.stdin.on("error", () => {
@@ -420,10 +455,10 @@ export function createRunner({ registry, store, config }) {
   }
 
   async function waitWithAbort(agentId, req) {
-    const waitTimeoutMs =
-      req.wait_timeout_ms !== undefined && req.wait_timeout_ms !== null
-        ? Number(req.wait_timeout_ms)
-        : config.defaultWaitTimeoutMs ?? 120000;
+    const waitTimeoutMs = resolveTimeoutMs(
+      req.wait_timeout_ms,
+      config.defaultWaitTimeoutMs ?? 120000
+    );
 
     let abortHandler = null;
     if (req.signal) {
@@ -512,6 +547,7 @@ export function createRunner({ registry, store, config }) {
       throw err;
     }
 
+    const allAgentIds = items.map((it) => it.record.agent_id);
     let nextIdx = 0;
     async function worker() {
       while (true) {
@@ -530,7 +566,7 @@ export function createRunner({ registry, store, config }) {
         const finished = await executeTurn(latest, task, { isResume: false });
         if (onItemDone) {
           try {
-            await onItemDone(finished, idx);
+            await onItemDone(finished, idx, allAgentIds);
           } catch {
             // ignore callback errors
           }

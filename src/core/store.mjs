@@ -178,8 +178,14 @@ export function createAgentStore({
   }
 
   function pickNewerRecord(memRec, diskRec) {
-    if (memRec.host_pid === process.pid) return memRec;
-    if (diskRec.host_pid !== memRec.host_pid && !isTerminalStatus(diskRec.status) && isPidAlive(diskRec.host_pid)) {
+    if (memRec.host_pid === process.pid && !isTerminalStatus(memRec.status)) {
+      return memRec;
+    }
+    if (
+      diskRec.host_pid !== process.pid &&
+      !isTerminalStatus(diskRec.status) &&
+      isPidAlive(diskRec.host_pid)
+    ) {
       return diskRec;
     }
     const memTurns = Array.isArray(memRec.turns) ? memRec.turns.length : 0;
@@ -307,6 +313,7 @@ export function createAgentStore({
       turns: [],
       git_summary: null,
     };
+    deletedIds.delete(agentId);
     agents.set(agentId, record);
     persistToDisk();
     persistLiveSnapshot({ immediate: true });

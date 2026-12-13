@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import { getWorktreeDiff } from "../core/worktree.mjs";
+import { truncateText } from "../utils/text.mjs";
 
 export function buildToolDefinitions() {
   const backendEnum = ["codex", "opencode", "grok"];
@@ -214,8 +216,14 @@ export function buildToolDefinitions() {
           cwd: { type: "string" },
           worktree: { type: "boolean" },
           name: { type: "string" },
+          role: commonAgentProps.role,
+          system_prompt: commonAgentProps.system_prompt,
           files: { type: "array", items: { type: "string" } },
           output_schema: { type: "object" },
+          allowed_tools: commonAgentProps.allowed_tools,
+          disallowed_tools: commonAgentProps.disallowed_tools,
+          max_turns: commonAgentProps.max_turns,
+          extra_args: commonAgentProps.extra_args,
           timeout_ms: { type: "integer" },
           wait_timeout_ms: { type: "integer", default: 120000 },
           max_output_chars: { type: "integer" },
@@ -290,6 +298,15 @@ export function buildToolDefinitions() {
           limit: { type: "integer", default: 30 },
           compact: { type: "boolean", default: true },
           delete_branch: { type: "boolean", default: false },
+          max_age_ms: {
+            type: "integer",
+            description: "Minimum age in ms when action='prune' (default 0 prunes all finished agents).",
+          },
+          statuses: {
+            type: "array",
+            items: { type: "string" },
+            description: "Statuses to remove when action='prune'.",
+          },
           reason: { type: "string" },
         },
         required: ["action"],
@@ -357,6 +374,8 @@ export function buildToolDefinitions() {
             description: "Optional context window size (e.g. 500000 or '500k').",
           },
           focus: { type: "string" },
+          role: { type: "string" },
+          output_schema: { type: "object" },
           native_review: { type: "boolean", default: true },
           include_diff_preview: { type: "boolean", default: true },
           max_diff_chars: { type: "integer", default: 16000 },
@@ -436,11 +455,29 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         if (!rec) {
           throw new Error(`Agent not found: ${args.agent_id}`);
         }
+        const maxOut =
+          args.max_output_chars !== undefined && args.max_output_chars !== null
+            ? Number(args.max_output_chars)
+            : config.maxResponseChars;
         const summary = store.summarize(rec, {
-          maxOutputChars: args.max_output_chars || config.maxResponseChars,
+          maxOutputChars: maxOut,
           includeEvents: args.include_events !== false,
           includeTurns: args.include_turns !== false,
         });
+        if (
+          rec.artifact_path &&
+          fs.existsSync(rec.artifact_path) &&
+          (!maxOut || maxOut > (rec.output_text || "").length)
+        ) {
+          try {
+            const artifactText = fs.readFileSync(rec.artifact_path, "utf8");
+            if (artifactText.length > (rec.output_text || "").length) {
+              summary.output_text = truncateText(artifactText, maxOut);
+            }
+          } catch {
+            // ignore unreadable artifact
+          }
+        }
         if (args.include_diff_patch && rec.worktree?.path) {
           summary.git_diff = await getWorktreeDiff(rec.worktree.path, {
             includePatch: true,
@@ -471,17 +508,22 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
           };
         }
         if (action === "cancel") {
+          if (!args.agent_id) throw new Error("manage_agents action 'cancel' requires agent_id");
           return runner.cancelAgent(args.agent_id, args.reason);
         }
         if (action === "cancel_all") {
           return runner.cancelAll(args.reason);
         }
         if (action === "cleanup_worktree") {
+          if (!args.agent_id) {
+            throw new Error("manage_agents action 'cleanup_worktree' requires agent_id");
+          }
           return runner.cleanupWorktreeForAgent(args.agent_id, {
             deleteBranch: Boolean(args.delete_branch),
           });
         }
         if (action === "remove") {
+          if (!args.agent_id) throw new Error("manage_agents action 'remove' requires agent_id");
           const rec = store.get(args.agent_id);
           if (!rec) throw new Error(`Agent not found: ${args.agent_id}`);
           if (rec.status === "running" || rec.status === "queued") {
@@ -496,7 +538,14 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
           return { agent_id: args.agent_id, removed: ok };
         }
         if (action === "prune") {
-          const removed = store.prune();
+          const pruneOpts = {};
+          if (args.max_age_ms !== undefined && args.max_age_ms !== null) {
+            pruneOpts.maxAgeMs = Number(args.max_age_ms);
+          }
+          if (Array.isArray(args.statuses) && args.statuses.length > 0) {
+            pruneOpts.statuses = args.statuses;
+          }
+          const removed = store.prune(pruneOpts);
           return { pruned_count: removed };
         }
         throw new Error(`Unknown manage_agents action: ${action}`);

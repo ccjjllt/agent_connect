@@ -98,6 +98,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.ok(invNew.args.includes("-C"));
     assert.ok(invNew.args.includes("-s"));
     assert.ok(invNew.args.includes("read-only"));
+    assert.ok(invNew.args.includes('approval_policy="never"'));
     assert.ok(invNew.args.includes("--skip-git-repo-check"));
     assert.ok(invNew.args.includes("-m"));
     assert.ok(invNew.args.includes("gpt-6.2-sol"));
@@ -129,6 +130,7 @@ test("codex buildInvocation handles new, resume, fork, and native review properl
     assert.equal(invResume.args.includes("-s"), false);
     assert.equal(invResume.args.includes("--skip-git-repo-check"), false);
     assert.ok(invResume.args.includes('sandbox_mode="workspace-write"'));
+    assert.ok(invResume.args.includes('approval_policy="never"'));
     assert.ok(invResume.args.includes("model_context_window=500000"));
     assert.deepEqual(invResume.args.slice(-2), ["thread-123", "-"]);
     cleanupPaths(invResume.cleanupPaths);
@@ -206,6 +208,35 @@ test("codex parser extracts thread_id, reasoning, activity, usage, and output fi
   assert.equal(res.reasoning, "Checked auth");
   assert.deepEqual(res.usage, { input_tokens: 100, output_tokens: 50 });
   assert.equal(res.events.length, 1);
+
+  // Prefers phase="final_answer" over commentary, and clears transient error on turn.completed
+  const phaseParser = codexBackend.createOutputParser({ parserMode: "jsonl" });
+  phaseParser.feedLine(JSON.stringify({ type: "thread.started", thread_id: "th_p" }));
+  phaseParser.feedLine(JSON.stringify({ type: "error", message: "Transient stream reset" }));
+  phaseParser.feedLine(
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", phase: "final_answer", text: "Verified answer." },
+    })
+  );
+  phaseParser.feedLine(
+    JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", phase: "commentary", text: "Trailing commentary" },
+    })
+  );
+  phaseParser.feedLine(JSON.stringify({ type: "turn.completed", usage: { total_tokens: 50 } }));
+  const phaseRes = phaseParser.finalize({ exitCode: 0 });
+  assert.equal(phaseRes.text, "Verified answer.");
+  assert.equal(phaseRes.error, null);
+  assert.equal(phaseRes.stopReason, "EndTurn");
+
+  // turn.failed remains fatal even on exitCode === 0
+  const failedParser = codexBackend.createOutputParser({ parserMode: "jsonl" });
+  failedParser.feedLine(JSON.stringify({ type: "turn.failed", error: { message: "Fatal turn failure" } }));
+  const failedRes = failedParser.finalize({ exitCode: 0 });
+  assert.equal(failedRes.stopReason, "Error");
+  assert.match(failedRes.error, /Fatal turn failure/);
 });
 
 test("opencode buildInvocation & parser handle models, agents, sessions, and JSONL", async () => {
@@ -291,6 +322,33 @@ test("opencode buildInvocation & parser handle models, agents, sessions, and JSO
     );
     const multiParsed = multiParser.finalize({ exitCode: 0 });
     assert.equal(multiParsed.text, "Inspecting package.json.\n\nProject name is agent-connect.");
+
+    // OpenCode transient error recovers on subsequent text/step_finish + cumulative cost + richer tool summary
+    const recoverParser = opencodeBackend.createOutputParser();
+    recoverParser.feedLine(JSON.stringify({ type: "error", sessionID: "ses_rec", error: "server_error: Upstream request failed: Endpoint is unavailable." }));
+    recoverParser.feedLine(
+      JSON.stringify({
+        type: "tool_use",
+        sessionID: "ses_rec",
+        part: { type: "tool", tool: "read", state: { input: { filePath: "/repo/src/index.mjs" } } },
+      })
+    );
+    recoverParser.feedLine(JSON.stringify({ type: "step_finish", part: { cost: 0.002, reason: "tool-calls", tokens: { total: 10 } } }));
+    recoverParser.feedLine(JSON.stringify({ type: "text", sessionID: "ses_rec", part: { text: "Recovered cleanly." } }));
+    recoverParser.feedLine(JSON.stringify({ type: "step_finish", part: { cost: 0.003, reason: "stop", tokens: { total: 25 } } }));
+    const recParsed = recoverParser.finalize({ exitCode: 0 });
+    assert.equal(recParsed.error, null);
+    assert.equal(recParsed.stopReason, "EndTurn");
+    assert.equal(recParsed.text, "Recovered cleanly.");
+    assert.equal(recParsed.usage.cost, 0.005);
+    assert.equal(recParsed.events[1].summary, "read: /repo/src/index.mjs");
+
+    // Unrecovered error with no output text on exit 0 still fails
+    const unrecParser = opencodeBackend.createOutputParser();
+    unrecParser.feedLine(JSON.stringify({ type: "error", error: "Upstream unavailable" }));
+    const unrecParsed = unrecParser.finalize({ exitCode: 0 });
+    assert.equal(unrecParsed.stopReason, "Error");
+    assert.equal(unrecParsed.error, "Upstream unavailable");
   } finally {
     cleanupPaths([fake.dir, cwd]);
   }
@@ -329,14 +387,23 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     assert.ok(inv.args.includes("grok-4.7"));
     assert.ok(inv.args.includes("--reasoning-effort"));
     assert.ok(inv.args.includes("xhigh"));
+    assert.ok(inv.args.includes("--sandbox"));
+    assert.equal(inv.args[inv.args.indexOf("--sandbox") + 1], "read-only");
     assert.ok(inv.args.includes("--permission-mode"));
-    assert.ok(inv.args.includes("plan"));
+    assert.equal(inv.args[inv.args.indexOf("--permission-mode") + 1], "auto");
+    assert.ok(inv.args.includes("--always-approve"));
+    assert.ok(inv.args.includes("--no-plan"));
     assert.ok(inv.args.includes("--disallowed-tools"));
+    const roDisIdx = inv.args.indexOf("--disallowed-tools");
+    assert.match(inv.args[roDisIdx + 1], /run_terminal_cmd/);
+    assert.match(inv.args[roDisIdx + 1], /monitor/);
+    assert.match(inv.args[roDisIdx + 1], /enter_plan_mode/);
+    assert.match(inv.args[roDisIdx + 1], /exit_plan_mode/);
     assert.ok(inv.args.includes("--json-schema"));
     assert.ok(inv.args.includes("--max-turns"));
     cleanupPaths(inv.cleanupPaths);
 
-    // Default permission_mode -> auto_approve + ask_user_question disallowed
+    // Default permission_mode -> auto_approve + --no-plan + enter_plan_mode/ask_user_question disallowed
     const invDefault = await grokBackend.buildInvocation(
       { cwd, prompt: "Implement helper", model: "grok-4.7" },
       { config }
@@ -344,9 +411,12 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     assert.ok(invDefault.args.includes("--permission-mode"));
     assert.equal(invDefault.args[invDefault.args.indexOf("--permission-mode") + 1], "auto");
     assert.ok(invDefault.args.includes("--always-approve"));
+    assert.ok(invDefault.args.includes("--no-plan"));
     const disIdx = invDefault.args.indexOf("--disallowed-tools");
     assert.ok(disIdx !== -1);
     assert.match(invDefault.args[disIdx + 1], /ask_user_question/);
+    assert.match(invDefault.args[disIdx + 1], /enter_plan_mode/);
+    assert.match(invDefault.args[disIdx + 1], /exit_plan_mode/);
     cleanupPaths(invDefault.cleanupPaths);
 
     const parser = grokBackend.createOutputParser();
@@ -452,6 +522,74 @@ test("grok buildInvocation & parser handle prompt-file, permissions, resume, and
     }
 
     cleanupPaths([fakeGrokHome]);
+
+    // 5. Grok streaming parser: tool_call detail, skip noisy updates/usage, separate text turns,
+    // filter foreground subagent duplicate text, recover transient error, and catch stderr permission aborts
+    const richParser = grokBackend.createOutputParser();
+    richParser.feedLine(JSON.stringify({ type: "error", message: "Transient error before retry" }));
+    richParser.feedLine(JSON.stringify({ type: "text", data: "Check" }));
+    richParser.feedLine(JSON.stringify({ type: "text", data: "ing" }));
+    richParser.feedLine(
+      JSON.stringify({
+        type: "tool_call",
+        toolCallId: "tc_1",
+        toolName: "read_file",
+        rawInput: { target_file: "/repo/package.json" },
+      })
+    );
+    richParser.feedLine(
+      JSON.stringify({ type: "tool_call_update", toolCallId: "tc_1", status: "completed" })
+    );
+    richParser.feedLine(
+      JSON.stringify({
+        type: "tool_call",
+        toolCallId: "tc_sub_1",
+        toolName: "spawn_subagent",
+        rawInput: { description: "inspect child" },
+      })
+    );
+    richParser.feedLine(JSON.stringify({ type: "text", data: "subagent noisy tokens" }));
+    richParser.feedLine(
+      JSON.stringify({
+        type: "tool_call_update",
+        toolCallId: "tc_sub_1",
+        status: "completed",
+        rawOutput: { type: "SubagentCompleted", output: "done" },
+      })
+    );
+    richParser.feedLine(JSON.stringify({ type: "usage", usage: { input_tokens: 100 } }));
+    richParser.feedLine(JSON.stringify({ type: "text", data: "Final verdict." }));
+    richParser.feedLine(
+      JSON.stringify({
+        type: "end",
+        stopReason: "end_turn",
+        sessionId: "g_rich",
+        total_cost_usd: 0.012,
+        num_turns: 2,
+        usage: { input_tokens: 120, output_tokens: 40 },
+      })
+    );
+    const richRes = richParser.finalize({ exitCode: 0 });
+    assert.equal(richRes.text, "Checking\n\nFinal verdict.");
+    assert.equal(richRes.error, null);
+    assert.equal(richRes.usage.cost, 0.012);
+    assert.equal(richRes.usage.num_turns, 2);
+    assert.equal(richRes.events.some((e) => e.type === "usage"), false);
+    assert.equal(richRes.events.some((e) => e.type === "tool_call_update"), false);
+    assert.equal(
+      richRes.events.some((e) => e.type === "tool_call" && e.summary === "read_file: /repo/package.json"),
+      true
+    );
+
+    const permParser = grokBackend.createOutputParser();
+    permParser.feedLine(JSON.stringify({ type: "text", data: "Starting..." }));
+    permParser.feedLine(JSON.stringify({ type: "end", stopReason: "end_turn", sessionId: "g_perm" }));
+    const permRes = permParser.finalize({
+      exitCode: 0,
+      stderr: "permission required: Measure was not run, as a headless run cannot ask for approval\n",
+    });
+    assert.equal(permRes.stopReason, "PermissionRequired");
+    assert.match(permRes.error, /permission required/i);
   } finally {
     cleanupPaths([fake.dir, cwd]);
   }

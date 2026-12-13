@@ -26,9 +26,9 @@ const CAPABILITIES = {
 
 const CACHE_TTL_MS = 60_000;
 const versionCache = new Map();
-let modelsCache = { ts: 0, models: [] };
-let agentsCache = { ts: 0, agents: [] };
-let debugConfigCache = { ts: 0, metaByModel: new Map() };
+let modelsCache = { ts: 0, binPath: null, models: [] };
+let agentsCache = { ts: 0, binPath: null, agents: [] };
+let debugConfigCache = { ts: 0, binPath: null, metaByModel: new Map() };
 
 function readOpencodeModelsCacheFile() {
   const metaMap = new Map();
@@ -56,7 +56,12 @@ function readOpencodeModelsCacheFile() {
 
 async function fetchOpencodeDebugConfigMeta(binPath, refresh = false) {
   const now = Date.now();
-  if (!refresh && debugConfigCache.metaByModel.size > 0 && now - debugConfigCache.ts < CACHE_TTL_MS) {
+  if (
+    !refresh &&
+    debugConfigCache.binPath === binPath &&
+    debugConfigCache.metaByModel.size > 0 &&
+    now - debugConfigCache.ts < CACHE_TTL_MS
+  ) {
     return debugConfigCache.metaByModel;
   }
   const metaByModel = new Map();
@@ -64,10 +69,12 @@ async function fetchOpencodeDebugConfigMeta(binPath, refresh = false) {
     env: buildChildEnv(),
     timeoutMs: 12000,
   });
-  if (!res.ok) return debugConfigCache.metaByModel;
+  if (!res.ok) return debugConfigCache.binPath === binPath ? debugConfigCache.metaByModel : metaByModel;
   try {
     const docs = JSON.parse(res.stdout);
-    if (!Array.isArray(docs)) return debugConfigCache.metaByModel;
+    if (!Array.isArray(docs)) {
+      return debugConfigCache.binPath === binPath ? debugConfigCache.metaByModel : metaByModel;
+    }
     for (const doc of docs) {
       const providers = doc?.info?.providers;
       if (!providers || typeof providers !== "object") continue;
@@ -89,16 +96,21 @@ async function fetchOpencodeDebugConfigMeta(binPath, refresh = false) {
         }
       }
     }
-    debugConfigCache = { ts: now, metaByModel };
+    debugConfigCache = { ts: now, binPath, metaByModel };
     return metaByModel;
   } catch {
-    return debugConfigCache.metaByModel;
+    return debugConfigCache.binPath === binPath ? debugConfigCache.metaByModel : metaByModel;
   }
 }
 
 async function fetchOpencodeModels(binPath, refresh = false) {
   const now = Date.now();
-  if (!refresh && modelsCache.models.length > 0 && now - modelsCache.ts < CACHE_TTL_MS) {
+  if (
+    !refresh &&
+    modelsCache.binPath === binPath &&
+    modelsCache.models.length > 0 &&
+    now - modelsCache.ts < CACHE_TTL_MS
+  ) {
     return modelsCache.models;
   }
   const [res, debugMeta] = await Promise.all([
@@ -108,7 +120,7 @@ async function fetchOpencodeModels(binPath, refresh = false) {
     }),
     fetchOpencodeDebugConfigMeta(binPath, refresh),
   ]);
-  if (!res.ok) return modelsCache.models;
+  if (!res.ok) return modelsCache.binPath === binPath ? modelsCache.models : [];
 
   const fileMeta = readOpencodeModelsCacheFile();
   const lines = res.stdout
@@ -134,23 +146,28 @@ async function fetchOpencodeModels(binPath, refresh = false) {
     };
   });
 
-  modelsCache = { ts: now, models };
+  modelsCache = { ts: now, binPath, models };
   return models;
 }
 
 async function fetchOpencodeAgents(binPath, refresh = false) {
   const now = Date.now();
-  if (!refresh && agentsCache.agents.length > 0 && now - agentsCache.ts < CACHE_TTL_MS) {
+  if (
+    !refresh &&
+    agentsCache.binPath === binPath &&
+    agentsCache.agents.length > 0 &&
+    now - agentsCache.ts < CACHE_TTL_MS
+  ) {
     return agentsCache.agents;
   }
   const res = await execFileQuick(binPath, ["debug", "agents"], {
     env: buildChildEnv(),
     timeoutMs: 12000,
   });
-  if (!res.ok) return agentsCache.agents;
+  if (!res.ok) return agentsCache.binPath === binPath ? agentsCache.agents : [];
   try {
     const parsed = JSON.parse(res.stdout);
-    if (!Array.isArray(parsed)) return agentsCache.agents;
+    if (!Array.isArray(parsed)) return agentsCache.binPath === binPath ? agentsCache.agents : [];
     const agents = parsed
       .filter((a) => !a.hidden)
       .map((a) => ({
@@ -159,10 +176,10 @@ async function fetchOpencodeAgents(binPath, refresh = false) {
         mode: a.mode || "primary",
         description: a.description || "",
       }));
-    agentsCache = { ts: now, agents };
+    agentsCache = { ts: now, binPath, agents };
     return agents;
   } catch {
-    return agentsCache.agents;
+    return agentsCache.binPath === binPath ? agentsCache.agents : [];
   }
 }
 
@@ -359,10 +376,39 @@ export const opencodeBackend = {
     const errors = [];
     let lastPushKind = null;
     let sawJsonEvent = false;
+    let hasUnresolvedError = false;
     let usage = null;
-    let cost = null;
+    let totalCost = null;
     let liveTextPreview = "";
     let liveReasoningPreview = "";
+
+    function formatToolSummary(ev, part) {
+      const toolName = String(part?.tool || ev.tool || part?.name || "tool").trim();
+      const inputObj =
+        part?.state?.input && typeof part.state.input === "object" ? part.state.input : null;
+      let detail = "";
+      if (inputObj) {
+        const raw =
+          inputObj.filePath ??
+          inputObj.path ??
+          inputObj.file_path ??
+          inputObj.command ??
+          inputObj.pattern ??
+          inputObj.query;
+        if (typeof raw === "string" && raw.trim()) {
+          const s = raw.trim();
+          const hasPathKey = Boolean(inputObj.filePath || inputObj.path || inputObj.file_path);
+          detail = (hasPathKey && s.includes("/") && s.length > 50 ? path.basename(s) : s).slice(
+            0,
+            120
+          );
+        }
+      } else if (typeof part?.state?.title === "string" && part.state.title.trim()) {
+        const t = part.state.title.trim();
+        if (t !== toolName) detail = t.slice(0, 120);
+      }
+      return (detail ? `${toolName}: ${detail}` : toolName).slice(0, 180);
+    }
 
     function extractSessionId(ev) {
       return (
@@ -422,6 +468,7 @@ export const opencodeBackend = {
               ? ev.error
               : ev.error?.message || ev.message || JSON.stringify(ev);
           errors.push(String(msg));
+          hasUnresolvedError = true;
           pushBoundedEvent(events, {
             type: "error",
             summary: String(msg),
@@ -431,14 +478,22 @@ export const opencodeBackend = {
         }
 
         if (type === "text") {
+          let emitted = "";
           if (typeof ev.delta === "string") {
+            emitted = ev.delta;
             pushText(ev.delta, false);
           } else if (typeof part?.text === "string") {
+            emitted = part.text;
             pushText(part.text, true);
           } else if (typeof ev.text === "string") {
+            emitted = ev.text;
             pushText(ev.text, true);
           } else if (typeof ev.data === "string") {
+            emitted = ev.data;
             pushText(ev.data, false);
+          }
+          if (emitted.trim()) {
+            hasUnresolvedError = false;
           }
           return;
         }
@@ -453,10 +508,9 @@ export const opencodeBackend = {
         }
 
         if (type === "tool_use" || part?.type === "tool") {
-          const toolName = part?.tool || ev.tool || part?.name || "tool";
           pushBoundedEvent(events, {
             type: "tool_use",
-            summary: String(toolName),
+            summary: formatToolSummary(ev, part),
             timestamp: new Date().toISOString(),
           });
           return;
@@ -465,20 +519,28 @@ export const opencodeBackend = {
         if (type === "step_finish" || part?.tokens || ev.usage) {
           if (part?.tokens) usage = part.tokens;
           else if (ev.usage) usage = ev.usage;
-          if (part?.cost !== undefined) cost = part.cost;
-          else if (ev.cost !== undefined) cost = ev.cost;
+          const stepCost = part?.cost ?? ev.cost;
+          if (typeof stepCost === "number" && Number.isFinite(stepCost)) {
+            totalCost = (totalCost ?? 0) + stepCost;
+          }
+          if (part?.reason === "stop" || ev.reason === "stop") {
+            hasUnresolvedError = false;
+          }
           return;
         }
 
         // Generic message container fallback
         if (part?.type === "text" && typeof part.text === "string") {
           pushText(part.text, true);
+          if (part.text.trim()) hasUnresolvedError = false;
         } else if (typeof ev.message?.content === "string") {
           pushText(ev.message.content, true);
+          if (ev.message.content.trim()) hasUnresolvedError = false;
         } else if (Array.isArray(ev.message?.parts)) {
           for (const p of ev.message.parts) {
             if (p?.type === "text" && typeof p.text === "string") {
               pushText(p.text, true);
+              if (p.text.trim()) hasUnresolvedError = false;
             }
           }
         }
@@ -508,13 +570,21 @@ export const opencodeBackend = {
         if (!text && !sawJsonEvent && errors.length === 0 && stdout.trim()) {
           text = stdout.trim();
         }
+        const fatalError =
+          exitCode !== 0
+            ? errors.length > 0
+              ? errors.join("\n")
+              : stderr.trim() || null
+            : errors.length > 0 && (hasUnresolvedError || !text)
+            ? errors.join("\n")
+            : null;
         return {
           text,
           reasoning: reasoningChunks.join("").trim(),
           sessionId,
-          usage: cost !== null ? { ...(usage || {}), cost } : usage,
-          stopReason: exitCode === 0 ? "EndTurn" : "Error",
-          error: errors.length > 0 ? errors.join("\n") : exitCode !== 0 ? stderr.trim() : null,
+          usage: totalCost !== null ? { ...(usage || {}), cost: totalCost } : usage,
+          stopReason: exitCode === 0 && !fatalError ? "EndTurn" : "Error",
+          error: fatalError,
           events,
         };
       },
