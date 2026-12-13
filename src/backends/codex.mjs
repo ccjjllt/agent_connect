@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createCodexLiveSession } from "../core/live-session.mjs";
 import { execFileQuick } from "../utils/exec.mjs";
 import {
   buildChildEnv,
@@ -32,6 +33,10 @@ const CAPABILITIES = {
   imageInput: true,
   agentProfiles: true,
   contextWindow: true,
+  liveSession: true,
+  midTurnSteer: true,
+  turnInterrupt: true,
+  userInputRelay: true,
 };
 
 function getCodexHome() {
@@ -162,6 +167,42 @@ export const codexBackend = {
       models: filtered,
       source: path.join(getCodexHome(), "models_cache.json"),
     };
+  },
+
+  supportsLiveSession(req = {}, ctx = {}) {
+    const config = ctx.config || {};
+    if (req.mode === "review" && req.nativeReview) return false;
+    if (req.agent_profile) return false;
+    if (Array.isArray(req.add_dirs) && req.add_dirs.length > 0) return false;
+    if (Array.isArray(req.extra_args) && req.extra_args.length > 0) return false;
+    if (Array.isArray(config?.backends?.codex?.extraArgs) && config.backends.codex.extraArgs.length > 0) {
+      return false;
+    }
+    return true;
+  },
+
+  createLiveSession(req, ctx = {}) {
+    const config = ctx.config || {};
+    const bin = this.resolveBin(config);
+    if (!bin) {
+      throw new Error("codex binary not found in PATH or ~/.local/bin");
+    }
+    return createCodexLiveSession({
+      bin,
+      cwd: req.cwd,
+      env: buildChildEnv(req.env),
+      model: req.model || config?.backends?.codex?.defaultModel || null,
+      reasoning_effort: req.reasoning_effort || null,
+      context_window: req.context_window ?? null,
+      permission_mode: normalizePermissionMode(
+        req.permission_mode,
+        config.defaultPermissionMode || "auto_approve"
+      ),
+      role: req.role || null,
+      system_prompt: req.system_prompt || null,
+      session_id: req.session_id || null,
+      fork: Boolean(req.fork),
+    });
   },
 
   async buildInvocation(req, ctx = {}) {

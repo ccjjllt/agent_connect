@@ -197,6 +197,8 @@ function statusBadge(status) {
   switch (status) {
     case "running":
       return `${ANSI.cyan}●${ANSI.reset}`;
+    case "awaiting_input":
+      return `${ANSI.yellow}?${ANSI.reset}`;
     case "queued":
       return `${ANSI.yellow}◌${ANSI.reset}`;
     case "completed":
@@ -242,7 +244,7 @@ function formatAgentLine(agent, nowMs, termWidth) {
   const labelPart = label ? ` ${ANSI.dim}(${compactText(label, 18)})${ANSI.reset}` : "";
 
   let timingMs = agent.duration_ms;
-  if (agent.status === "running" || agent.status === "queued") {
+  if (agent.status === "running" || agent.status === "queued" || agent.status === "awaiting_input") {
     const refTs = parseTs(agent.started_at || agent.created_at);
     if (Number.isFinite(refTs)) timingMs = Math.max(0, nowMs - refTs);
   }
@@ -250,11 +252,15 @@ function formatAgentLine(agent, nowMs, termWidth) {
   const badges = [];
   if (timingStr) badges.push(timingStr);
   if (agent.worktree_branch) badges.push("wt");
+  if (agent.queued_messages && agent.queued_messages > 0) badges.push(`Q${agent.queued_messages}`);
   if (agent.turn_count && agent.turn_count > 1) badges.push(`T${agent.turn_count}`);
   const metaPart = badges.length > 0 ? ` ${ANSI.gray}${badges.join("·")}${ANSI.reset}` : "";
 
   let activity = "";
-  if (agent.status === "running") {
+  if (agent.status === "awaiting_input") {
+    const qText = agent.pending_input?.summary || "awaiting input";
+    activity = ` ${ANSI.yellow}? ${compactText(qText, 38)}${ANSI.reset}`;
+  } else if (agent.status === "running") {
     const lastSummary =
       typeof agent.last_event === "string" ? agent.last_event : agent.last_event?.summary;
     if (lastSummary) {
@@ -337,7 +343,7 @@ async function main() {
 
   for (const agent of entries) {
     if (!agent || !agent.agent_id) continue;
-    if (agent.status === "running" || agent.status === "queued") {
+    if (agent.status === "running" || agent.status === "queued" || agent.status === "awaiting_input") {
       if (isPidAlive(agent.host_pid)) {
         active.push(agent);
       }
@@ -354,11 +360,13 @@ async function main() {
   if (displayList.length === 0) return;
 
   const runningCount = active.filter((a) => a.status === "running").length;
+  const awaitingCount = active.filter((a) => a.status === "awaiting_input").length;
   const queuedCount = active.filter((a) => a.status === "queued").length;
   const doneCount = shownRecent.length;
 
   const summaryParts = [];
   if (runningCount > 0) summaryParts.push(`${ANSI.cyan}${runningCount} running${ANSI.reset}`);
+  if (awaitingCount > 0) summaryParts.push(`${ANSI.yellow}${awaitingCount} awaiting${ANSI.reset}`);
   if (queuedCount > 0) summaryParts.push(`${ANSI.yellow}${queuedCount} queued${ANSI.reset}`);
   if (doneCount > 0) summaryParts.push(`${ANSI.green}${doneCount} recent${ANSI.reset}`);
 

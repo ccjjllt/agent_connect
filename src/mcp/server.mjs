@@ -10,12 +10,12 @@ const SUPPORTED_PROTOCOL_VERSIONS = [
 ];
 
 const SERVER_INSTRUCTIONS = [
-  "Agent Connect bridges Antigravity CLI to codex-cli, opencode, and grok-cli as multi-agent subagents.",
-  "1) Call list_backends / list_models to check auth and pick any model or reasoning_effort freely.",
-  "2) Execution has NO hard timeout cap by default (timeout_ms: 0) so deep models run freely to completion like Antigravity subagents—do NOT set timeout_ms unless explicitly asked.",
-  "3) Long calls return still_running: true (or wait_timed_out: true in wait_agents) after wait_timeout_ms (default 120s) only to stay under MCP RPC limits; the agent is NOT interrupted—keep calling wait_agents until completion.",
-  "4) Use run_agent for single tasks, or spawn_agent + wait_agents for parallel delegation; set worktree: true when parallel agents modify files.",
-  "5) Use send_to_agent to continue or fork an agent session, fanout_agents for parallel multi-model runs, and code_review for read-only diff reviews.",
+  "Agent Connect bridges Antigravity CLI to codex-cli, opencode, and grok-cli as persistent bidirectional live subagents.",
+  "1) For the closest experience to native Antigravity subagents (async wakeup, persistent session binding, mid-turn steering, and question relay), launch `codex-agent`, `opencode-agent`, or `grok-agent` via `invoke_subagent` and communicate via `send_message`.",
+  "2) Or call MCP tools directly: list_backends / list_models to pick any model or reasoning_effort freely; transport='auto' keeps live bidirectional RPC sessions warm (`turn/steer`, `_session/steering`, `_x.ai/interject`, `turn/interrupt`, `requestUserInput`).",
+  "3) Execution has NO hard timeout cap by default (timeout_ms: 0) so deep models run freely to completion—do NOT set timeout_ms unless explicitly asked.",
+  "4) Long calls return still_running: true (or wait_timed_out: true) after wait_timeout_ms (default 120s) only to stay under MCP RPC deadlines; keep calling wait_agents until completion. If status='awaiting_input', relay pending_input and reply via send_to_agent.",
+  "5) Use send_to_agent with delivery='auto'|'steer'|'queue'|'interrupt' to converse with running or idle agents, and manage_agents ('interrupt', 'close_session', 'cancel') for lifecycle control.",
 ].join("\n");
 
 export function createMcpServer({

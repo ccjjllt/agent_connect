@@ -5,16 +5,16 @@ Lightweight, zero-dependency MCP server + CLI + Antigravity skill bridging **Ant
 ## Features
 
 - **Zero Runtime Dependencies**: Pure Node.js ESM (`>=20.0.0`), fast startup, stdio MCP transport.
-- **3 Terminal Agent Backends**:
-  - `codex` (`codex exec`, `codex exec resume/fork`, `codex review`, `-m`, `-c model_reasoning_effort=...`, `-c model_context_window=...`, `--output-schema`, `-i` images, sandboxing)
-  - `opencode` (`opencode run --format json`, 110+ models via `provider/model#variant`, enriched context/effort metadata, `--agent build|plan|explore|general`, `--session/--fork`, `-f` files)
-  - `grok` (`grok --prompt-file ... --output-format streaming-json`, `-m`, `--reasoning-effort`, `context_window` e.g. `500k` via isolated `GROK_HOME` overlay, `-r/--fork-session`, `--permission-mode`, `--tools/--disallowed-tools`, `--json-schema`)
-- **Antigravity-Style Multi-Agent Subagents**:
-  - Sync (`run_agent`), async background (`spawn_agent` + `wait_agents` + `get_agent`), session continuation/forking (`send_to_agent`), and lifecycle management (`manage_agents` with `compact` list & `cancel_all`).
+- **3 Deeply Adapted Terminal Agent Backends (Live Bidirectional RPC + CLI Fallback)**:
+  - `codex` (`codex app-server --stdio` live persistent sessions with `turn/steer`, `turn/interrupt`, `item/tool/requestUserInput` relay, `thread/start|resume|fork`, `model_context_window`; plus `codex exec` / `codex review` fallback)
+  - `opencode` (`opencode acp` live persistent sessions with `_session/steering`, `session/cancel`, `session/fork`, dynamic `session/set_config_option` for `model`/`effort`/`mode`, 88+ models; plus `opencode run --format json` fallback)
+  - `grok` (`grok agent --no-leader stdio` live ACP sessions with `_x.ai/interject`, `session/cancel`, `GROK_HOME` `500k` overlay; plus `grok --sandbox read-only --prompt-file` fallback for strict `read_only` & tool-filtered runs)
+- **Native Antigravity Subagent Experience (`invoke_subagent` + `send_message`)**:
+  - **Persistent 1:1 Native Subagent Wrappers (`codex-agent`, `opencode-agent`, `grok-agent`, `inheritMcp: true`)**: Launch via `invoke_subagent` for background execution, automatic wakeup on completion, seamless `send_message` multi-turn routing, mid-turn steering, queued follow-ups, non-destructive interrupts, and `awaiting_input` question relay.
+  - **Mid-Turn Delivery (`delivery: "auto" | "steer" | "queue" | "interrupt"`)**: Send messages to running agents via native mid-turn steering (`turn/steer` / `_session/steering` / `_x.ai/interject`), automatic queued follow-ups (`Q<n>`), or soft interrupts (`manage_agents` `action: "interrupt"` / `"close_session"`).
   - **Unlimited Execution + Non-Blocking MCP Wait Slice (`wait_timeout_ms`)**: Execution has **no hard timeout cap by default (`defaultTimeoutMs: 0`)**, letting deep models (`ultra`, `persistent`, `xhigh`, `max`) finish naturally like Antigravity subagents. Long calls gracefully return `still_running: true` (or `partial_timeout: true` in `fanout_agents` / `wait_timed_out: true` in `wait_agents`) after `wait_timeout_ms` (default 120s) without interrupting the running agent or hitting 3-minute MCP RPC deadlines.
 - **Live Antigravity UI Visibility (Per-Session Isolated)**:
-  - **Per-Session Stacked Status Line (`bin/statusline.mjs`)**: Each bridge process writes to `~/.agent-connect/live/<ownerPid>.json`, so concurrent Antigravity sessions only see their own `codex` / `opencode` / `grok` calls beneath their dialog box (never leaking across sessions).
-  - **Native Subagent Wrappers (`codex-agent`, `opencode-agent`, `grok-agent`)**: Installed into `~/.gemini/config/agents/` so Antigravity can also launch them via `invoke_subagent` with native Active Tasks bar & `/agents` inspector integration.
+  - **Per-Session Stacked Status Line (`bin/statusline.mjs`)**: Each bridge process writes to `~/.agent-connect/live/<ownerPid>.json`, so concurrent Antigravity sessions only see their own `codex` / `opencode` / `grok` calls (`●` running, `?` awaiting input, `◌` queued, `Q<n>` queued count, `1h05m` long-run timer, `500k` context, live tool/command activity) directly beneath their dialog box.
 - **Full-Autonomy + Artifact Handoffs**: Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`) for downstream inspection or peer handoff without truncation loss.
 - **Git Worktree Isolation**: Pass `worktree: true` on parallel writing agents so each edits safely in a temporary git worktree with automatic `git_summary` diff reporting.
 - **Parallel Fanout & Code Review**:
@@ -72,6 +72,8 @@ Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to overrid
 {
   "defaultTimeoutMs": 0,
   "defaultWaitTimeoutMs": 120000,
+  "defaultTransport": "auto",
+  "liveSessionIdleMs": 900000,
   "maxConcurrency": 4,
   "defaultPermissionMode": "auto_approve",
   "backends": {

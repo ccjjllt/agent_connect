@@ -62,6 +62,7 @@ export function createOrchestrator({ runner, store, config }) {
         permission_mode: t.permission_mode || req.permission_mode,
         context_window: t.context_window ?? req.context_window,
         timeout_ms: t.timeout_ms ?? req.timeout_ms,
+        transport: t.transport ?? req.transport,
         worktree: t.worktree ?? req.worktree,
       }));
     } else if (Array.isArray(req.targets) && req.targets.length > 0) {
@@ -76,6 +77,7 @@ export function createOrchestrator({ runner, store, config }) {
         permission_mode: tgt.permission_mode || req.permission_mode,
         context_window: tgt.context_window ?? req.context_window,
         timeout_ms: tgt.timeout_ms ?? req.timeout_ms,
+        transport: tgt.transport ?? req.transport,
         worktree: tgt.worktree ?? req.worktree,
       }));
     } else {
@@ -334,6 +336,7 @@ export function createOrchestrator({ runner, store, config }) {
         title: req.title,
         output_schema: rev.output_schema || req.output_schema,
         timeout_ms: rev.timeout_ms ?? req.timeout_ms,
+        transport: rev.transport ?? req.transport,
         prompt: useNativeCodex ? "" : `${focusLine}${baseInstructions}`,
       };
     });

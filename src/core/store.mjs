@@ -6,7 +6,9 @@ import { scheduleLongTimeout } from "../utils/exec.mjs";
 import { getAgentConnectHome } from "../utils/paths.mjs";
 import { truncateText } from "../utils/text.mjs";
 
-const isTerminalStatus = (status) => status !== "running" && status !== "queued";
+const isWaitSettledStatus = (status) => status !== "running" && status !== "queued";
+const isActiveProcessStatus = (status) =>
+  status === "running" || status === "queued" || status === "awaiting_input";
 
 export function createAgentStore({
   storePath = path.join(getAgentConnectHome(), "agents.json"),
@@ -54,6 +56,10 @@ export function createAgentStore({
       permission_mode: rec.permission_mode,
       cwd: rec.cwd,
       status: rec.status,
+      transport: rec.transport || "cli",
+      live_session_open: Boolean(rec.live_session_open),
+      queued_messages: rec.queued_messages || 0,
+      pending_input: rec.pending_input || null,
       owner_pid: ownerPid,
       host_pid: rec.host_pid ?? process.pid,
       child_pid: rec.child_pid ?? null,
@@ -99,7 +105,7 @@ export function createAgentStore({
       for (const rec of agents.values()) {
         // Strictly isolate per-bridge-process live snapshots so sessions never bleed into each other
         if (rec.host_pid !== process.pid) continue;
-        if (!isTerminalStatus(rec.status)) {
+        if (isActiveProcessStatus(rec.status)) {
           active.push(rec);
         } else {
           const finishedTs = Date.parse(rec.finished_at || rec.created_at || 0);
@@ -166,8 +172,10 @@ export function createAgentStore({
       const list = Array.isArray(raw?.agents) ? raw.agents : [];
       for (const item of list) {
         if (!item || !item.agent_id) continue;
-        if (!isTerminalStatus(item.status) && !isPidAlive(item.host_pid)) {
+        if (isActiveProcessStatus(item.status) && !isPidAlive(item.host_pid)) {
           item.status = "interrupted";
+          item.live_session_open = false;
+          item.pending_input = null;
           item.error = item.error || "Previous bridge process exited while agent was active";
           item.finished_at = item.finished_at || new Date().toISOString();
         }
@@ -179,12 +187,12 @@ export function createAgentStore({
   }
 
   function pickNewerRecord(memRec, diskRec) {
-    if (memRec.host_pid === process.pid && !isTerminalStatus(memRec.status)) {
+    if (memRec.host_pid === process.pid && isActiveProcessStatus(memRec.status)) {
       return memRec;
     }
     if (
       diskRec.host_pid !== process.pid &&
-      !isTerminalStatus(diskRec.status) &&
+      isActiveProcessStatus(diskRec.status) &&
       isPidAlive(diskRec.host_pid)
     ) {
       return diskRec;
@@ -230,7 +238,7 @@ export function createAgentStore({
         );
         for (const item of sorted) {
           if (merged.size <= maxStoredAgents) break;
-          if (isTerminalStatus(item.status)) {
+          if (!isActiveProcessStatus(item.status)) {
             merged.delete(item.agent_id);
             agents.delete(item.agent_id);
             fs.rmSync(path.join(artifactsDir, `${item.agent_id}.md`), { force: true });
@@ -309,6 +317,11 @@ export function createAgentStore({
       cwd: fields.cwd,
       worktree: fields.worktree || null,
       session_id: fields.session_id || null,
+      transport: fields.transport || "cli",
+      live_session_open: Boolean(fields.live_session_open),
+      queued_messages: 0,
+      pending_input: null,
+      active_turn_id: null,
       host_pid: fields.host_pid ?? process.pid,
       child_pid: fields.child_pid ?? null,
       status,
@@ -346,12 +359,20 @@ export function createAgentStore({
     if (Array.isArray(rec.events) && rec.events.length > maxEventBuffer) {
       rec.events = rec.events.slice(rec.events.length - maxEventBuffer);
     }
-    if (patch.status && isTerminalStatus(patch.status)) {
-      runtimeControls.delete(agentId);
+    if (patch.status && isWaitSettledStatus(patch.status)) {
+      if (!isActiveProcessStatus(patch.status)) {
+        runtimeControls.delete(agentId);
+      }
       persistToDisk();
       persistLiveSnapshot({ immediate: true });
       emitter.emit(`done:${agentId}`, rec);
-    } else if (patch.status || patch.child_pid !== undefined) {
+    } else if (
+      patch.status ||
+      patch.child_pid !== undefined ||
+      patch.queued_messages !== undefined ||
+      patch.pending_input !== undefined ||
+      patch.live_session_open !== undefined
+    ) {
       persistLiveSnapshot({ immediate: true });
     }
     emitter.emit("change", rec);
@@ -411,7 +432,7 @@ export function createAgentStore({
     const now = Date.now();
     let removed = 0;
     for (const [id, rec] of agents.entries()) {
-      if (!isTerminalStatus(rec.status)) continue;
+      if (isActiveProcessStatus(rec.status)) continue;
       if (statuses && !statuses.includes(rec.status)) continue;
       if (maxAgeMs > 0) {
         const ts = Date.parse(rec.finished_at || rec.created_at || 0);
@@ -434,7 +455,7 @@ export function createAgentStore({
     if (!current) {
       return Promise.reject(new Error(`Unknown agent_id: ${agentId}`));
     }
-    if (isTerminalStatus(current.status) || signal?.aborted) {
+    if (isWaitSettledStatus(current.status) || signal?.aborted) {
       return Promise.resolve(current);
     }
 
@@ -482,7 +503,7 @@ export function createAgentStore({
     const start = Date.now();
     const isFinished = (id) => {
       const a = agents.get(id);
-      return !a || isTerminalStatus(a.status);
+      return !a || isWaitSettledStatus(a.status);
     };
 
     if (!signal?.aborted) {
@@ -540,7 +561,7 @@ export function createAgentStore({
     for (const id of uniqueIds) {
       const rec = agents.get(id);
       if (!rec) continue;
-      if (!isTerminalStatus(rec.status)) pending.push(rec);
+      if (!isWaitSettledStatus(rec.status)) pending.push(rec);
       else completed.push(rec);
     }
 
@@ -556,7 +577,7 @@ export function createAgentStore({
     { maxOutputChars = 40000, includeEvents = false, includeTurns = false, compact = false } = {}
   ) {
     if (!rec) return null;
-    const isActive = !isTerminalStatus(rec.status);
+    const isActive = isActiveProcessStatus(rec.status);
     const refTs = Date.parse(rec.started_at || rec.created_at || 0);
     const elapsedMs = isActive && Number.isFinite(refTs) ? Math.max(0, Date.now() - refTs) : rec.duration_ms;
     const lastEvent =
@@ -574,7 +595,11 @@ export function createAgentStore({
         reasoning_effort: rec.reasoning_effort,
         context_window: rec.context_window ?? null,
         permission_mode: rec.permission_mode,
+        transport: rec.transport || "cli",
+        live_session_open: Boolean(rec.live_session_open),
+        queued_messages: rec.queued_messages || 0,
         status: rec.status,
+        pending_input: rec.pending_input || null,
         session_id: rec.session_id,
         duration_ms: rec.duration_ms,
         elapsed_ms: elapsedMs,
@@ -599,6 +624,10 @@ export function createAgentStore({
       context_window: rec.context_window ?? null,
       agent_profile: rec.agent_profile,
       permission_mode: rec.permission_mode,
+      transport: rec.transport || "cli",
+      live_session_open: Boolean(rec.live_session_open),
+      queued_messages: rec.queued_messages || 0,
+      pending_input: rec.pending_input || null,
       cwd: rec.cwd,
       worktree: rec.worktree,
       session_id: rec.session_id,
@@ -656,6 +685,13 @@ export function createAgentStore({
       let n = 0;
       for (const a of agents.values()) {
         if (a.host_pid === process.pid && a.status === "queued") n += 1;
+      }
+      return n;
+    },
+    get awaitingInputCount() {
+      let n = 0;
+      for (const a of agents.values()) {
+        if (a.host_pid === process.pid && a.status === "awaiting_input") n += 1;
       }
       return n;
     },

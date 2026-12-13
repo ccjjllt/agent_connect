@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createAcpLiveSession } from "../core/live-session.mjs";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
 import {
@@ -31,6 +32,10 @@ const CAPABILITIES = {
   imageInput: false,
   agentProfiles: true,
   contextWindow: true,
+  liveSession: true,
+  midTurnSteer: true,
+  turnInterrupt: true,
+  userInputRelay: false,
 };
 
 function getGrokHome() {
@@ -134,7 +139,7 @@ export function upsertModelContextWindowToml(tomlText, targetModel, tokens) {
   return out.join("\n").replace(/\n+$/, "") + "\n";
 }
 
-function createGrokConfigOverlay(realGrokHome, targetModel, tokens) {
+export function createGrokConfigOverlay(realGrokHome, targetModel, tokens) {
   const overlayDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-connect-grokhome-"));
   let baseToml = "";
 
@@ -365,6 +370,76 @@ export const grokBackend = {
       models: filterModels(merged, opts),
       source: path.join(getGrokHome(), "models_cache.json"),
     };
+  },
+
+  supportsLiveSession(req = {}, ctx = {}) {
+    const config = ctx.config || {};
+    const perm = normalizePermissionMode(
+      req.permission_mode,
+      config.defaultPermissionMode || "auto_approve"
+    );
+    if (perm === "read_only") return false;
+    if (req.fork) return false;
+    if (req.output_schema) return false;
+    if (Array.isArray(req.allowed_tools) && req.allowed_tools.length > 0) return false;
+    if (Array.isArray(req.disallowed_tools) && req.disallowed_tools.length > 0) return false;
+    if (req.max_turns) return false;
+    if (req.system_prompt || req.agent_profile) return false;
+    if (Array.isArray(req.extra_args) && req.extra_args.length > 0) return false;
+    if (Array.isArray(config?.backends?.grok?.extraArgs) && config.backends.grok.extraArgs.length > 0) {
+      return false;
+    }
+    return true;
+  },
+
+  createLiveSession(req, ctx = {}) {
+    const config = ctx.config || {};
+    const bin = this.resolveBin(config);
+    if (!bin) {
+      throw new Error("grok binary not found in PATH or ~/.grok/bin");
+    }
+
+    const perm = normalizePermissionMode(
+      req.permission_mode,
+      config.defaultPermissionMode || "auto_approve"
+    );
+    const model = req.model || config?.backends?.grok?.defaultModel || null;
+    const contextTokens = parseContextWindow(req.context_window);
+    const cleanupPaths = [];
+    const extraEnv = { ...(req.env || {}) };
+
+    if (contextTokens) {
+      const realGrokHome = extraEnv.GROK_HOME
+        ? path.resolve(extraEnv.GROK_HOME)
+        : getGrokHome();
+      const grokCfg = readGrokConfig(realGrokHome);
+      const cached = readGrokModelsCache(realGrokHome);
+      const fallbackModel = cached.models.find((m) => !m.hidden)?.id || "grok-4.7";
+      const targetModel =
+        model || config?.backends?.grok?.defaultModel || grokCfg.defaultModel || fallbackModel;
+      const overlayDir = createGrokConfigOverlay(realGrokHome, targetModel, contextTokens);
+      cleanupPaths.push(overlayDir);
+      extraEnv.GROK_HOME = overlayDir;
+    }
+
+    const args = ["agent", "--no-leader", "--always-approve"];
+    if (model) args.push("-m", model);
+    if (req.reasoning_effort) args.push("--reasoning-effort", req.reasoning_effort);
+    args.push("stdio");
+
+    return createAcpLiveSession({
+      flavor: "grok",
+      bin,
+      args,
+      cwd: req.cwd,
+      env: buildChildEnv(extraEnv),
+      model,
+      reasoning_effort: req.reasoning_effort || null,
+      permission_mode: perm,
+      session_id: req.session_id || null,
+      fork: false,
+      cleanupPaths,
+    });
   },
 
   async buildInvocation(req, ctx = {}) {

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createAcpLiveSession } from "../core/live-session.mjs";
 import { execFileQuick } from "../utils/exec.mjs";
 import { buildChildEnv, resolveBinary } from "../utils/paths.mjs";
 import { appendRollingTail } from "../utils/text.mjs";
@@ -22,6 +23,10 @@ const CAPABILITIES = {
   worktreeIsolation: true,
   imageInput: true, // via -f
   agentProfiles: true, // build, plan, explore, general, etc.
+  liveSession: true,
+  midTurnSteer: true,
+  turnInterrupt: true,
+  userInputRelay: false,
 };
 
 const CACHE_TTL_MS = 60_000;
@@ -258,6 +263,45 @@ export const opencodeBackend = {
       agents,
       source: "opencode models",
     };
+  },
+
+  supportsLiveSession(req = {}, ctx = {}) {
+    const config = ctx.config || {};
+    if (req.standalone || config?.backends?.opencode?.standalone) return false;
+    if (req.agent_profile && !["build", "plan"].includes(req.agent_profile)) return false;
+    if (Array.isArray(req.extra_args) && req.extra_args.length > 0) return false;
+    if (
+      Array.isArray(config?.backends?.opencode?.extraArgs) &&
+      config.backends.opencode.extraArgs.length > 0
+    ) {
+      return false;
+    }
+    return true;
+  },
+
+  createLiveSession(req, ctx = {}) {
+    const config = ctx.config || {};
+    const bin = this.resolveBin(config);
+    if (!bin) {
+      throw new Error("opencode binary not found in PATH or ~/.opencode/bin");
+    }
+    const perm = normalizePermissionMode(
+      req.permission_mode,
+      config.defaultPermissionMode || "auto_approve"
+    );
+    const derivedPerm = req.agent_profile === "plan" ? "read_only" : perm;
+    return createAcpLiveSession({
+      flavor: "opencode",
+      bin,
+      args: ["acp"],
+      cwd: req.cwd,
+      env: buildChildEnv(req.env),
+      model: req.model || config?.backends?.opencode?.defaultModel || null,
+      reasoning_effort: req.reasoning_effort || null,
+      permission_mode: derivedPerm,
+      session_id: req.session_id || null,
+      fork: Boolean(req.fork),
+    });
   },
 
   async buildInvocation(req, ctx = {}) {

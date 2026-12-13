@@ -93,12 +93,17 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     const sendTool = toolsList.result.tools.find((t) => t.name === "send_to_agent");
     assert.ok(sendTool.inputSchema.properties.role);
     assert.ok(sendTool.inputSchema.properties.allowed_tools);
+    assert.ok(sendTool.inputSchema.properties.delivery);
+    assert.ok(sendTool.inputSchema.properties.answers);
+    assert.ok(sendTool.inputSchema.properties.transport);
     const reviewTool = toolsList.result.tools.find((t) => t.name === "code_review");
     assert.ok(reviewTool.inputSchema.properties.role);
     assert.ok(reviewTool.inputSchema.properties.output_schema);
     const manageTool = toolsList.result.tools.find((t) => t.name === "manage_agents");
     assert.ok(manageTool.inputSchema.properties.max_age_ms);
     assert.ok(manageTool.inputSchema.properties.statuses);
+    assert.ok(manageTool.inputSchema.properties.action.enum.includes("interrupt"));
+    assert.ok(manageTool.inputSchema.properties.action.enum.includes("close_session"));
     const waitTool = toolsList.result.tools.find((t) => t.name === "wait_agents");
     assert.ok(waitTool.inputSchema.properties.wait_timeout_ms);
 
@@ -114,6 +119,8 @@ test("MCP stdio server handles initialize, ping, tools/list, resources, and tool
     assert.equal(statusJson.server, "agent-connect");
     assert.equal(statusJson.default_timeout_ms, 0);
     assert.equal(statusJson.default_wait_timeout_ms, 120000);
+    assert.equal(statusJson.default_transport, "auto");
+    assert.equal(statusJson.live_session_idle_ms, 900000);
     assert.equal(statusJson.backends.length, 3);
 
     // 6. tools/call list_backends & list_models (including _meta.progressToken)

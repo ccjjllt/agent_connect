@@ -47,6 +47,13 @@ export function buildToolDefinitions() {
       enum: permEnum,
       description: "Normalized safety/approval policy. Default 'auto_approve' for full autonomous subagent execution. Use 'read_only' for audits/reviews.",
     },
+    transport: {
+      type: "string",
+      enum: ["auto", "live", "cli"],
+      default: "auto",
+      description:
+        "Session transport: 'auto' (default: persistent bidirectional live RPC when supported, CLI fallback for incompatible flags), 'live', or 'cli'.",
+    },
     cwd: {
       type: "string",
       description: "Working directory for the agent. Defaults to current workspace.",
@@ -195,7 +202,19 @@ export function buildToolDefinitions() {
           },
           prompt: {
             type: "string",
-            description: "Follow-up prompt to send to the agent.",
+            description: "Follow-up prompt (or answer when agent status is 'awaiting_input') to send to the agent.",
+          },
+          delivery: {
+            type: "string",
+            enum: ["auto", "steer", "queue", "interrupt"],
+            default: "auto",
+            description:
+              "How to deliver a message if the agent is currently running: 'auto' (native mid-turn steer when supported, else queue), 'steer' (inject into active turn), 'queue' (run immediately after current turn), or 'interrupt' (cancel active turn preserving session and run new prompt).",
+          },
+          answers: {
+            type: "object",
+            description:
+              "Optional structured answers map when replying to status='awaiting_input' (otherwise `prompt` is used automatically).",
           },
           fork: {
             type: "boolean",
@@ -215,6 +234,7 @@ export function buildToolDefinitions() {
           },
           agent_profile: { type: "string" },
           permission_mode: { type: "string", enum: permEnum },
+          transport: commonAgentProps.transport,
           cwd: { type: "string" },
           worktree: { type: "boolean" },
           name: { type: "string" },
@@ -295,13 +315,22 @@ export function buildToolDefinitions() {
     {
       name: "manage_agents",
       description:
-        "List stored/running agents, cancel one or all running/queued agents, clean up a git worktree, remove an entry, or prune finished entries.",
+        "List stored/running agents, interrupt an active turn without destroying the live session, close a warm live session, cancel one or all active agents, clean up a git worktree, remove an entry, or prune finished entries.",
       inputSchema: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["list", "cancel", "cancel_all", "cleanup_worktree", "remove", "prune"],
+            enum: [
+              "list",
+              "interrupt",
+              "close_session",
+              "cancel",
+              "cancel_all",
+              "cleanup_worktree",
+              "remove",
+              "prune",
+            ],
           },
           agent_id: { type: "string" },
           status: { type: "string" },
@@ -347,6 +376,7 @@ export function buildToolDefinitions() {
           },
           cwd: { type: "string" },
           permission_mode: { type: "string", enum: permEnum },
+          transport: commonAgentProps.transport,
           context_window: {
             oneOf: [{ type: "integer" }, { type: "string" }],
             description: "Optional default context_window for targets/tasks (e.g. 500000 or '500k').",
@@ -392,6 +422,7 @@ export function buildToolDefinitions() {
           role: { type: "string" },
           output_schema: { type: "object" },
           native_review: { type: "boolean", default: true },
+          transport: commonAgentProps.transport,
           include_diff_preview: { type: "boolean", default: true },
           max_diff_chars: { type: "integer", default: 16000 },
           reviewers: {
@@ -420,6 +451,7 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
           backends,
           running_agents: store.runningCount,
           queued_agents: store.queuedCount,
+          awaiting_input_agents: store.awaitingInputCount,
           stored_agents: store.totalCount,
         };
       }
@@ -458,11 +490,15 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
         });
         const compact = Boolean(args.compact);
         const pendingIds = res.pending.map((r) => r.agent_id);
+        const awaitingIds = res.completed
+          .filter((r) => r.status === "awaiting_input")
+          .map((r) => r.agent_id);
         const out = {
           timed_out: res.timed_out,
           wait_timed_out: res.timed_out,
           still_running: pendingIds.length > 0,
           pending_agent_ids: pendingIds,
+          awaiting_input_agent_ids: awaitingIds,
           completed: res.completed.map((r) =>
             store.summarize(r, {
               maxOutputChars: config.maxResponseChars,
@@ -474,7 +510,10 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
             store.summarize(r, { compact: true })
           ),
         };
-        if (res.timed_out && pendingIds.length > 0) {
+        if (awaitingIds.length > 0) {
+          out.hint =
+            "Agent(s) paused with status='awaiting_input'. Relay pending_input question(s) to the parent/user and call send_to_agent with their answer to resume the active turn.";
+        } else if (res.timed_out && pendingIds.length > 0) {
           out.hint =
             "Wait window elapsed while agent(s) are still actively running uninterrupted in the background (NOT an agent timeout or failure). Call wait_agents again with pending_agent_ids to continue waiting until completion.";
         }
@@ -492,7 +531,10 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
           includeEvents: args.include_events !== false,
           includeTurns: args.include_turns !== false,
         });
-        const isActive = rec.status === "running" || rec.status === "queued";
+        const isActive =
+          rec.status === "running" ||
+          rec.status === "queued" ||
+          rec.status === "awaiting_input";
         if (
           !isActive &&
           rec.artifact_path &&
@@ -537,6 +579,16 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
             ),
           };
         }
+        if (action === "interrupt") {
+          if (!args.agent_id) throw new Error("manage_agents action 'interrupt' requires agent_id");
+          return runner.interruptAgent(args.agent_id, args.reason);
+        }
+        if (action === "close_session") {
+          if (!args.agent_id) {
+            throw new Error("manage_agents action 'close_session' requires agent_id");
+          }
+          return runner.closeSession(args.agent_id, args.reason);
+        }
         if (action === "cancel") {
           if (!args.agent_id) throw new Error("manage_agents action 'cancel' requires agent_id");
           return runner.cancelAgent(args.agent_id, args.reason);
@@ -556,9 +608,14 @@ export function createToolDispatcher({ registry, store, runner, orchestrator, co
           if (!args.agent_id) throw new Error("manage_agents action 'remove' requires agent_id");
           const rec = store.get(args.agent_id);
           if (!rec) throw new Error(`Agent not found: ${args.agent_id}`);
-          if (rec.status === "running" || rec.status === "queued") {
-            throw new Error(`Cannot remove active agent ${args.agent_id}; cancel it first.`);
+          if (
+            rec.status === "running" ||
+            rec.status === "queued" ||
+            rec.status === "awaiting_input"
+          ) {
+            throw new Error(`Cannot remove active agent ${args.agent_id}; cancel or interrupt it first.`);
           }
+          await runner.closeSession(args.agent_id, "Removed agent").catch(() => {});
           if (rec.worktree?.path) {
             await runner.cleanupWorktreeForAgent(args.agent_id, {
               deleteBranch: Boolean(args.delete_branch),

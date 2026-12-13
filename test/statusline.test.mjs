@@ -282,6 +282,37 @@ test("statusline isolates live snapshots per AGENT_CONNECT_OWNER_PID even for id
     });
     assert.equal(outLong.code, 0);
     assert.match(stripAnsi(outLong.stdout), /1h05m/);
+
+    // awaiting_input (?) + queued_messages (Q2)
+    fs.writeFileSync(
+      path.join(liveDir, "66666.json"),
+      JSON.stringify({
+        owner_pid: 66666,
+        updated_at: now,
+        agents: [
+          {
+            agent_id: "ag_ask",
+            backend: "codex",
+            model: "gpt-6.3-astra",
+            status: "awaiting_input",
+            queued_messages: 2,
+            pending_input: { summary: "Pick A or B" },
+            host_pid: process.pid,
+            cwd: sharedCwd,
+            started_at: now - 5000,
+          },
+        ],
+      })
+    );
+    const outAsk = await runStatusline({
+      homeDir,
+      stdinPayload: { terminal_width: 120, cwd: sharedCwd },
+      env: { AGENT_CONNECT_OWNER_PID: "66666" },
+    });
+    assert.equal(outAsk.code, 0);
+    const plainAsk = stripAnsi(outAsk.stdout);
+    assert.match(plainAsk, /1 awaiting/);
+    assert.match(plainAsk, /\? \[codex\].*Q2.*\? Pick A or B/);
   } finally {
     fs.rmSync(homeDir, { recursive: true, force: true });
   }

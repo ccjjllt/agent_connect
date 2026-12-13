@@ -5,6 +5,8 @@ import { getAgentConnectHome } from "./utils/paths.mjs";
 export const DEFAULT_CONFIG = {
   defaultTimeoutMs: 0,
   defaultWaitTimeoutMs: 120000,
+  defaultTransport: "auto",
+  liveSessionIdleMs: 900000,
   maxConcurrency: 4,
   maxStoredAgents: 200,
   maxEventBuffer: 200,
