@@ -1,90 +1,46 @@
-# Agent Connect (`agent-connect`)
+# Agent Connect
 
-Lightweight, zero-dependency MCP server + CLI + Antigravity skill bridging **Antigravity CLI (`agy`)** with **`codex-cli`**, **`opencode`**, and **`grok-cli`**, enabling subagent-style multi-agent orchestration with free model selection across backends.
+A lightweight, zero-runtime-overhead **Rust** MCP bridge & multi-agent orchestrator connecting **Antigravity CLI (`agy`)** with **Codex CLI (`codex`)**, **OpenCode (`opencode`)**, and **Grok CLI (`grok`)** as shared multiplexed persistent live subagents.
 
-## Features
+## Key Features
 
-- **Zero Runtime Dependencies**: Pure Node.js ESM (`>=20.0.0`), fast startup, stdio MCP transport.
-- **3 Deeply Adapted Terminal Agent Backends (Live Bidirectional RPC + CLI Fallback)**:
-  - `codex` (`codex app-server --stdio` live persistent sessions with `turn/steer`, `turn/interrupt`, `item/tool/requestUserInput` relay, `thread/start|resume|fork`, `model_context_window`; plus `codex exec` / `codex review` fallback)
-  - `opencode` (`opencode acp` live persistent sessions with `_session/steering`, `session/cancel`, `session/fork`, dynamic `session/set_config_option` for `model`/`effort`/`mode`, 88+ models; plus `opencode run --format json` fallback)
-  - `grok` (`grok agent --no-leader stdio` live ACP sessions with `_x.ai/interject`, `session/cancel`, `GROK_HOME` `500k` overlay; plus `grok --sandbox read-only --prompt-file` fallback for strict `read_only` & tool-filtered runs)
-- **Native Antigravity Subagent Experience (`invoke_subagent` + `send_message`)**:
-  - **Persistent 1:1 Native Subagent Wrappers (`codex-agent`, `opencode-agent`, `grok-agent`, `inheritMcp: true`)**: Launch via `invoke_subagent` for background execution, automatic wakeup on completion, seamless `send_message` multi-turn routing, mid-turn steering, queued follow-ups, non-destructive interrupts, and `awaiting_input` question relay.
-  - **Mid-Turn Delivery (`delivery: "auto" | "steer" | "queue" | "interrupt"`)**: Send messages to running agents via native mid-turn steering (`turn/steer` / `_session/steering` / `_x.ai/interject`), automatic queued follow-ups (`Q<n>`), or soft interrupts (`manage_agents` `action: "interrupt"` / `"close_session"`).
-  - **Unlimited Execution + Non-Blocking MCP Wait Slice (`wait_timeout_ms`)**: Execution has **no hard timeout cap by default (`defaultTimeoutMs: 0`)**, letting deep models (`ultra`, `persistent`, `xhigh`, `max`) finish naturally like Antigravity subagents. Long calls gracefully return `still_running: true` (or `partial_timeout: true` in `fanout_agents` / `wait_timed_out: true` in `wait_agents`) after `wait_timeout_ms` (default 120s) without interrupting the running agent or hitting 3-minute MCP RPC deadlines.
-- **Live Antigravity UI Visibility (Per-Session Isolated)**:
-  - **Per-Session Stacked Status Line (`bin/statusline.mjs`)**: Each bridge process writes to `~/.agent-connect/live/<ownerPid>.json`, so concurrent Antigravity sessions only see their own `codex` / `opencode` / `grok` calls (`●` running, `?` awaiting input, `◌` queued, `Q<n>` queued count, `1h05m` long-run timer, `500k` context, live tool/command activity) directly beneath their dialog box.
-- **Full-Autonomy + Artifact Handoffs**: Full untruncated outputs are saved to `artifact_path` (`~/.agent-connect/artifacts/<agent_id>.md`) for downstream inspection or peer handoff without truncation loss.
-- **Git Worktree Isolation**: Pass `worktree: true` on parallel writing agents so each edits safely in a temporary git worktree with automatic `git_summary` diff reporting.
-- **Parallel Fanout & Code Review**:
-  - `fanout_agents`: Parallel task execution or multi-model prompt broadcasting with bounded concurrency.
-  - `code_review`: Single or multi-model read-only review panel over uncommitted changes, branches, or commits.
+- **Full Native Rust Architecture**: Single compiled binary (`agent-connect`) with Tokio async stdio MCP server, non-blocking Unix domain socket IPC, coalesced disk persistence, and a **~2–5 ms** cold-start terminal statusLine (`statusline` bypasses async runtime initialization).
+- **Shared Multiplexed Backend Daemons**:
+  - **Codex (`codex app-server --stdio`)**: Multiple `threadId` conversations multiplex over one warm `app-server`, supporting `turn/steer`, `turn/interrupt`, `thread/resume`, `thread/fork`, and `item/tool/requestUserInput` relay.
+  - **OpenCode (`opencode acp`)**: Multiple `sessionId` conversations multiplex over one warm ACP process (`_session/steering`, `session/cancel`, `session/fork`, dynamic `model` / `effort` / `mode` switching, 88+ models).
+  - **Grok (`grok agent stdio`)**: Multiple `sessionId` conversations multiplex over one warm ACP process (`_x.ai/interject`, `session/cancel`, shared per-profile `GROK_HOME` `500k` context overlays), with automatic `read-only` CLI sandbox isolation for reviews/audits.
+- **Native Antigravity Subagent Integration (`invoke_subagent`)**:
+  - `codex-agent`, `opencode-agent`, and `grok-agent` pair `spawn_agent` with `agent-connect wait <agent_id> --close-on-signal --stream-events` over `~/.agent-connect/sock/owner-<pid>.sock`.
+  - Delivers **zero-polling reactive wakeup**, **instant mid-turn `send_message` steering**, live streamed activity logs in `/tasks`, native `Workspace: "branch" | "share"` pass-through, and automatic child session cancellation on `manage_subagents(kill)`.
+- **Parallel Orchestration & Code Reviews**: `fanout_agents` (with bounded concurrency & optional `worktree: true` isolation) and `code_review` (multi-model panel or native `codex review`).
 
-## Quick Start
+## Build & Install
 
 ```bash
-# 1. Inspect installed CLIs, auth status, and available models
-node ./bin/agent-connect.mjs doctor
-node ./bin/agent-connect.mjs models all --query gpt
+# Build optimized release binary
+cargo build --release
 
-# 2. Register MCP server, skill, native subagents & stacked statusLine in Antigravity CLI
-node ./bin/agent-connect.mjs install-agy
+# Register MCP server, native subagent wrappers, skill, statusLine, and ~/.local/bin/agent-connect symlink
+./target/release/agent-connect install-agy
 
-# 3. Verify Antigravity sees the MCP server & custom subagents
-agy mcp list
-agy agents
+# Verify environment & backend readiness
+agent-connect doctor
 ```
 
-## CLI Reference
+Then restart `agy` (or reconnect the `agent-connect` MCP server) to activate the Rust binary.
 
-- `agent-connect serve` (default): Start the MCP stdio server.
-- `agent-connect statusline`: Render the live Antigravity statusLine output from per-session `~/.agent-connect/live/<ownerPid>.json`.
-- `agent-connect doctor [--json]`: Check `codex`, `opencode`, `grok`, auth status, and Antigravity integration.
-- `agent-connect models [codex|opencode|grok|all] [--query <q>] [--provider <p>] [--include-hidden] [--refresh]`: List and filter available models.
-- `agent-connect run <backend> --prompt "..." [--model ...] [--effort ...] [--context-window 500k] [--timeout-ms 0] [--wait-timeout 120000] [--cwd ...] [--mode ...] [--worktree]`: Run a single turn directly from terminal.
-- `agent-connect install-agy [--uninstall] [--force-statusline]`: Install or remove MCP server (`agy mcp add`), skill (`~/.gemini/config/skills/agent-connect/SKILL.md`), native subagent wrappers (`~/.gemini/config/agents/*.md`), and stacked `statusLine` (`~/.gemini/antigravity-cli/settings.json`).
+## CLI Subcommands
 
-## MCP Tools (10)
+- `agent-connect [serve]` — Start the MCP stdio server + Unix domain socket IPC server (`~/.agent-connect/sock/owner-<pid>.sock`).
+- `agent-connect statusline` — Render per-session live status line for Antigravity (`stack_with_default: true`).
+- `agent-connect wait <agent_id> [--timeout-ms 0] [--close-on-signal] [--stream-events]` — Event-driven wait over Unix domain socket (with disk fallback).
+- `agent-connect doctor [--json]` — Inspect installed CLIs, auth, models, and `agy` configuration.
+- `agent-connect models [backend]` — List/search models across `codex`, `opencode`, and `grok`.
+- `agent-connect run <backend> -p "..."` — Run a one-shot turn from the terminal.
+- `agent-connect install-agy [--uninstall]` — Install or cleanly uninstall `agy` integration.
 
-1. `list_backends` — Check installed CLIs, versions, auth, and capabilities.
-2. `list_models` — Search models & reasoning effort options across all backends.
-3. `run_agent` — Synchronous single turn with model/effort/role/permission selection.
-4. `spawn_agent` — Background subagent launch returning `agent_id` immediately.
-5. `send_to_agent` — Resume or fork an agent session (optionally switching model).
-6. `wait_agents` — Wait for `all` or `any` background agents without polling.
-7. `get_agent` — Inspect status, output, events, turn history, and git diff.
-8. `manage_agents` — List, cancel, cleanup worktree, remove, or prune agents.
-9. `fanout_agents` — Parallel heterogeneous tasks or broadcast prompt to multiple models.
-10. `code_review` — Read-only single or multi-model diff review.
+## Running Tests
 
-## MCP Resources (3)
-
-- `bridge://status`
-- `bridge://agents`
-- `bridge://agents/{agent_id}`
-
-## Configuration (Optional)
-
-Create `~/.agent-connect/config.json` or `<repo>/.agent-connect.json` to override defaults:
-
-```json
-{
-  "defaultTimeoutMs": 0,
-  "defaultWaitTimeoutMs": 120000,
-  "defaultTransport": "auto",
-  "liveSessionIdleMs": 900000,
-  "maxConcurrency": 4,
-  "defaultPermissionMode": "auto_approve",
-  "backends": {
-    "codex": { "defaultModel": "gpt-6.2-sol" },
-    "opencode": { "standalone": false },
-    "grok": {}
-  }
-}
+```bash
+cargo test
 ```
-
-## Troubleshooting
-
-- **Grok reports not authenticated**: Run `grok login` in your terminal to sign in; `codex` and `opencode` remain immediately usable in the meantime.
-- **Permission modes**: Default is `"auto_approve"` (non-blocking subagent execution matching Antigravity subagents). Use `permission_mode: "read_only"` for audits/reviews or `"full_access"` for unsandboxed runs.
